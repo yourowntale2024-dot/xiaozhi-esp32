@@ -152,6 +152,14 @@ void OledDisplay::Unlock() { lvgl_port_unlock(); }
 
 void OledDisplay::SetChatMessage(const char* role, const char* content) {
     DisplayLockGuard lock(this);
+    const auto state = Application::GetInstance().GetDeviceState();
+    const bool normal = state == kDeviceStateIdle || state == kDeviceStateListening ||
+        state == kDeviceStateSpeaking || state == kDeviceStateConnecting ||
+        state == kDeviceStateNotifying;
+    const bool error = status_label_ &&
+        std::strcmp(lv_label_get_text(status_label_), Lang::Strings::ERROR) == 0;
+    if (normal && !error) content = "";
+
     if (chat_message_label_ == nullptr) {
         return;
     }
@@ -317,8 +325,8 @@ void OledDisplay::SetupUI_128x64() {
     // Face overlay: leave the original UI available for setup and alerts.
     face_ = lv_obj_create(screen);
     lv_obj_remove_style_all(face_);
-    lv_obj_set_size(face_, 128, 48);
-    lv_obj_set_pos(face_, 0, 16);
+    lv_obj_set_size(face_, 128, 64);
+    lv_obj_set_pos(face_, 0, 0);
     lv_obj_set_style_bg_color(face_, lv_color_black(), 0);
     lv_obj_set_style_bg_opa(face_, LV_OPA_COVER, 0);
     lv_obj_remove_flag(face_, LV_OBJ_FLAG_SCROLLABLE);
@@ -336,7 +344,12 @@ void OledDisplay::SetupUI_128x64() {
     eye_right_ = make_shape();
     mouth_ = make_shape();
     for (auto& detail : details_) detail = make_shape();
-    lv_obj_add_flag(face_, LV_OBJ_FLAG_HIDDEN);
+    face_wifi_ = lv_label_create(face_);
+    lv_obj_set_style_text_font(face_wifi_, icon_font, 0);
+    lv_obj_set_style_text_color(face_wifi_, lv_color_white(), 0);
+    lv_label_set_text(face_wifi_, "");
+    lv_obj_align(face_wifi_, LV_ALIGN_TOP_RIGHT, -2, 0);
+    face_start_ = lv_tick_get();
     face_timer_ = lv_timer_create([](lv_timer_t* timer) {
         static_cast<OledDisplay*>(lv_timer_get_user_data(timer))->UpdateFace();
     }, 80, this);
@@ -352,6 +365,7 @@ void OledDisplay::SetupUI_128x64() {
     lv_obj_set_style_text_color(low_battery_label_, lv_color_white(), 0);
     lv_obj_center(low_battery_label_);
     lv_obj_add_flag(low_battery_popup_, LV_OBJ_FLAG_HIDDEN);
+    UpdateFace();
 }
 
 void OledDisplay::SetupUI_128x32() {
@@ -448,16 +462,25 @@ void OledDisplay::UpdateFace() {
     const bool idle = state == kDeviceStateIdle;
     const bool listening = state == kDeviceStateListening;
     const bool speaking = state == kDeviceStateSpeaking;
-    const bool notification = notification_label_ &&
-        !lv_obj_has_flag(notification_label_, LV_OBJ_FLAG_HIDDEN);
-    if ((!idle && !listening && !speaking) || notification) {
+    const bool startup = state == kDeviceStateStarting;
+    const bool connecting = state == kDeviceStateConnecting;
+    const bool notifying = state == kDeviceStateNotifying;
+    const bool critical = state == kDeviceStateFatalError ||
+        (status_label_ && std::strcmp(lv_label_get_text(status_label_), Lang::Strings::ERROR) == 0);
+    // Only setup, activation, updates and actual errors retain the service UI.
+    const bool normal = idle || listening || speaking || connecting || notifying || startup;
+    if (!normal || critical) {
         lv_obj_add_flag(face_, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_style_opa(status_label_, LV_OPA_COVER, 0);
         return;
     }
     lv_obj_remove_flag(face_, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_style_opa(status_label_, LV_OPA_TRANSP, 0);
+    if (face_wifi_ && network_label_) {
+        const char* wifi = lv_label_get_text(network_label_);
+        if (std::strcmp(lv_label_get_text(face_wifi_), wifi) != 0)
+            lv_label_set_text(face_wifi_, wifi);
+    }
     const unsigned tick = lv_tick_get() / 80;
+    const bool boot = lv_tick_get() - face_start_ < 960;
     const auto& e = face_emotion_;
     const bool sleepy = idle && (power_save_ || e == "sleepy" || e == "sleep");
     const bool angry = e == "angry" || e == "annoyed";
@@ -466,13 +489,13 @@ void OledDisplay::UpdateFace() {
     const bool sad = e == "sad" || e == "crying";
     const bool surprise = e == "surprised" || e == "shocked";
     const bool love = e == "loving" || e == "love" || e == "heart" || e == "kissy";
-    const bool think = e == "thinking" || e == "thinking_face";
+    const bool think = connecting || e == "thinking" || e == "thinking_face";
     const bool confused = e == "confused" || e == "embarrassed";
-    const bool blink = tick % 59 >= 56;
+    const bool blink = boot ? (lv_tick_get() - face_start_ < 320) : tick % 59 >= 56;
     const int gaze[] = {0,0,0,-4,-4,0,0,4,4,0};
     int dx = sleepy ? 0 : angry ? int(tick % 3) - 1 : gaze[(tick / 12) % 10];
     auto shape = [](lv_obj_t* obj, int x, int y, int w, int h, int r, bool lit = true) {
-        lv_obj_set_pos(obj, x, y);
+        lv_obj_set_pos(obj, x, y + 13);
         lv_obj_set_size(obj, w, h);
         lv_obj_set_style_radius(obj, r, 0);
         lv_obj_set_style_bg_color(obj, lit ? lv_color_white() : lv_color_black(), 0);
@@ -510,7 +533,7 @@ void OledDisplay::UpdateFace() {
         shape(details_[0],x1+5,y+8,w-10,16,8,false);
         shape(details_[1],x2+5,y+8,w-10,16,8,false);
     }
-    if (speaking || laugh) {
+    if (speaking || notifying || laugh) {
         const int heights[] = {3,7,11,5,9,4,8};
         int mh=heights[tick%7];
         shape(mouth_,54,40-mh/2,20,mh,mh/2);
