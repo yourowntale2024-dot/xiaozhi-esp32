@@ -22,6 +22,8 @@ private:
     lv_obj_t* face_ = nullptr;
     lv_obj_t* face_wifi_ = nullptr;
     uint32_t face_start_ = 0;
+    uint32_t idle_since_ = 0, wake_since_ = 0, flag_since_ = 0;
+    bool was_idle_ = false, was_sleepy_ = false, flag_active_ = false, waking_ = false;
     lv_obj_t* eye_left_ = nullptr;
     lv_obj_t* eye_right_ = nullptr;
     lv_obj_t* mouth_ = nullptr;
