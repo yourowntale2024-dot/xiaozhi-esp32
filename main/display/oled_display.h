@@ -2,6 +2,7 @@
 #define OLED_DISPLAY_H
 
 #include "lvgl_display.h"
+#include <string>
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
 
@@ -22,6 +23,7 @@ private:
     lv_obj_t* eye_left_ = nullptr;
     lv_obj_t* eye_right_ = nullptr;
     lv_obj_t* mouth_ = nullptr;
+    lv_obj_t* details_[16] = {};
     lv_timer_t* face_timer_ = nullptr;
     std::string face_emotion_ = "neutral";
     bool power_save_ = false;
