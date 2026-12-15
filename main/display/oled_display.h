@@ -20,6 +20,8 @@ private:
     lv_obj_t* emotion_label_ = nullptr;
     lv_obj_t* chat_message_label_ = nullptr;
     lv_obj_t* face_ = nullptr;
+    lv_obj_t* face_wifi_ = nullptr;
+    uint32_t face_start_ = 0;
     lv_obj_t* eye_left_ = nullptr;
     lv_obj_t* eye_right_ = nullptr;
     lv_obj_t* mouth_ = nullptr;
