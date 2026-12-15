@@ -1,89 +1,62 @@
-name: Build Boards
+
+name: Build My Robot
 
 on:
-  # Manual runs exercise the full matrix, including CI-specific options.
   workflow_dispatch:
-  push:
-    branches:
-      - main
-      - ci/* # for ci test
-  pull_request:
-    branches:
-      - main
 
 permissions:
   contents: read
 
 jobs:
   prepare:
-    name: Determine variants to build
     runs-on: ubuntu-latest
     container:
       image: espressif/idf:release-v6.1
     outputs:
       variants: ${{ steps.select.outputs.variants }}
+
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Test build tooling
-        run: python -m unittest discover -s scripts/tests -v
-
       - id: select
-        name: Select variants based on changes
+        name: Select My Robot
         shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BEFORE_SHA: ${{ github.event.before }}
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          CHANGED_FILE="$RUNNER_TEMP/changed-files.txt"
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            git ls-files > "$CHANGED_FILE"
-          elif [[ "$EVENT_NAME" == "pull_request" ]]; then
-            # Checkout is the synthetic merge commit. Compare the PR branch
-            # from its merge base, excluding unrelated updates on main.
-            git diff --name-only --no-renames HEAD^1...HEAD^2 > "$CHANGED_FILE"
-          elif [[ "$BEFORE_SHA" =~ ^0+$ && "$GITHUB_REF" != "refs/heads/main" ]] && \
-               BASE_SHA=$(git merge-base HEAD origin/main); then
-            # First push of a ci/* branch has an all-zero before SHA.
-            git diff --name-only --no-renames "$BASE_SHA" HEAD > "$CHANGED_FILE"
-          elif [[ -n "$BEFORE_SHA" && ! "$BEFORE_SHA" =~ ^0+$ ]] && \
-               git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null; then
-            git diff --name-only --no-renames "$BEFORE_SHA" HEAD > "$CHANGED_FILE"
-          else
-            # A missing baseline (e.g. an unavailable force-pushed commit)
-            # must not silently omit changed boards.
-            git ls-files > "$CHANGED_FILE"
-          fi
-
-          cat "$CHANGED_FILE"
-
-          # Keep the full manual matrix out of environment variables.
-          python scripts/build.py --select-changed < "$CHANGED_FILE" > "$RUNNER_TEMP/variants.json"
-          {
-            printf 'variants='
-            cat "$RUNNER_TEMP/variants.json"
-          } >> "$GITHUB_OUTPUT"
+          git ls-files | python scripts/build.py --select-changed > /tmp/all-variants.json
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("/tmp/all-variants.json") as f:
+              variants = json.load(f)
+          selected = [
+              v for v in variants
+              if v.get("board") == "bread-compact-wifi"
+              and (v.get("ci_name") or v.get("full_name")) == "bread-compact-wifi"
+          ]
+          if len(selected) != 1:
+              raise SystemExit("Expected exactly one matching board variant")
+          print("variants=" + json.dumps(selected))
+          PY
 
   build:
-    name: Build ${{ matrix.ci_name || matrix.full_name }}
+    name: Build My Robot
     needs: prepare
-    if: ${{ needs.prepare.outputs.variants != '[]' }}
     strategy:
-      fail-fast: false  # 单个变体失败不影响其它变体
       matrix:
         include: ${{ fromJson(needs.prepare.outputs.variants) }}
+
     runs-on: ubuntu-latest
     container:
       image: espressif/idf:release-v6.1
+
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Build current variant
+      - name: Build firmware
         shell: bash
         env:
           BOARD: ${{ matrix.board }}
@@ -97,9 +70,9 @@ jobs:
           fi
           python scripts/build.py "$BOARD" --name "$VARIANT" "${OPTIONS[@]}"
 
-      - name: Upload artifacts
+      - name: Upload firmware
         uses: actions/upload-artifact@v7
         with:
-          name: xiaozhi_${{ matrix.ci_name || matrix.full_name }}_${{ github.sha }}
+          name: My-EMO-Robot-${{ github.sha }}
           path: build/merged-binary.bin
           if-no-files-found: error
