@@ -1,10 +1,11 @@
+
 #ifndef OLED_DISPLAY_H
 #define OLED_DISPLAY_H
 
 #include "lvgl_display.h"
-
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
+#include <string>
 
 class OledDisplay : public LvglDisplay {
 private:
@@ -21,6 +22,17 @@ private:
     lv_obj_t* emotion_label_ = nullptr;
     lv_obj_t* chat_message_label_ = nullptr;
 
+    lv_obj_t* face_ = nullptr;
+    lv_obj_t* eye_left_ = nullptr;
+    lv_obj_t* eye_right_ = nullptr;
+    lv_obj_t* mouth_ = nullptr;
+    lv_timer_t* face_timer_ = nullptr;
+
+    std::string face_emotion_ = "neutral";
+    bool power_save_ = false;
+
+    void UpdateFace();
+
     virtual bool Lock(int timeout_ms = 0) override;
     virtual void Unlock() override;
 
@@ -28,8 +40,11 @@ private:
     void SetupUI_128x32();
 
 public:
-    OledDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel, int width,
-                int height, bool mirror_x, bool mirror_y);
+    OledDisplay(esp_lcd_panel_io_handle_t panel_io,
+                esp_lcd_panel_handle_t panel,
+                int width, int height,
+                bool mirror_x, bool mirror_y);
+
     ~OledDisplay();
 
     virtual void SetupUI() override;
@@ -41,4 +56,4 @@ public:
     void SetPowerSaveMode(bool on) override;
 };
 
-#endif  // OLED_DISPLAY_H
+#endif
