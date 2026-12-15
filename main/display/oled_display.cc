@@ -1,4 +1,6 @@
 #include "oled_display.h"
+#include "application.h"
+#include <cstring>
 #include "assets/lang_config.h"
 #include "lvgl_font.h"
 #include "lvgl_theme.h"
@@ -103,6 +105,8 @@ void OledDisplay::SetupUI() {
 }
 
 OledDisplay::~OledDisplay() {
+    if (face_timer_) { lv_timer_delete(face_timer_); face_timer_ = nullptr; }
+    if (face_) { lv_obj_del(face_); face_ = nullptr; }
     if (content_ != nullptr) {
         lv_obj_del(content_);
     }
@@ -153,7 +157,7 @@ void OledDisplay::SetChatMessage(const char* role, const char* content) {
     }
 
     // Replace all newlines with spaces
-    std::string content_str = content;
+    std::string content_str = content ? content : "";
     std::replace(content_str.begin(), content_str.end(), '\n', ' ');
 
     lv_anim_delete(chat_message_label_, nullptr);
@@ -239,6 +243,7 @@ void OledDisplay::SetupUI_128x64() {
     battery_label_ = lv_label_create(right_icons);
     lv_label_set_text(battery_label_, "");
     lv_obj_set_style_text_font(battery_label_, icon_font, 0);
+    lv_obj_add_flag(battery_label_, LV_OBJ_FLAG_HIDDEN);
 
     /* Layer 2: Status bar - for center text labels */
     status_bar_ = lv_obj_create(screen);
@@ -308,6 +313,33 @@ void OledDisplay::SetupUI_128x64() {
     lv_obj_set_style_anim(chat_message_label_, &a, LV_PART_MAIN);
     lv_obj_set_style_anim_duration(chat_message_label_, lv_anim_speed_clamped(60, 300, 60000),
                                    LV_PART_MAIN);
+
+    // Face overlay: leave the original UI available for setup and alerts.
+    face_ = lv_obj_create(screen);
+    lv_obj_remove_style_all(face_);
+    lv_obj_set_size(face_, 128, 48);
+    lv_obj_set_pos(face_, 0, 16);
+    lv_obj_set_style_bg_color(face_, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(face_, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(face_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(face_, LV_OBJ_FLAG_CLICKABLE);
+    auto make_shape = [this]() {
+        auto obj = lv_obj_create(face_);
+        lv_obj_remove_style_all(obj);
+        lv_obj_set_style_bg_color(obj, lv_color_white(), 0);
+        lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+        return obj;
+    };
+    eye_left_ = make_shape();
+    eye_right_ = make_shape();
+    mouth_ = make_shape();
+    for (auto& detail : details_) detail = make_shape();
+    lv_obj_add_flag(face_, LV_OBJ_FLAG_HIDDEN);
+    face_timer_ = lv_timer_create([](lv_timer_t* timer) {
+        static_cast<OledDisplay*>(lv_timer_get_user_data(timer))->UpdateFace();
+    }, 80, this);
 
     low_battery_popup_ = lv_obj_create(screen);
     lv_obj_set_scrollbar_mode(low_battery_popup_, LV_SCROLLBAR_MODE_OFF);
@@ -410,8 +442,98 @@ void OledDisplay::SetupUI_128x32() {
                                    LV_PART_MAIN);
 }
 
+void OledDisplay::UpdateFace() {
+    if (!face_) return;
+    const auto state = Application::GetInstance().GetDeviceState();
+    const bool idle = state == kDeviceStateIdle;
+    const bool listening = state == kDeviceStateListening;
+    const bool speaking = state == kDeviceStateSpeaking;
+    const bool notification = notification_label_ &&
+        !lv_obj_has_flag(notification_label_, LV_OBJ_FLAG_HIDDEN);
+    if ((!idle && !listening && !speaking) || notification) {
+        lv_obj_add_flag(face_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_opa(status_label_, LV_OPA_COVER, 0);
+        return;
+    }
+    lv_obj_remove_flag(face_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_opa(status_label_, LV_OPA_TRANSP, 0);
+    const unsigned tick = lv_tick_get() / 80;
+    const auto& e = face_emotion_;
+    const bool sleepy = idle && (power_save_ || e == "sleepy" || e == "sleep");
+    const bool angry = e == "angry" || e == "annoyed";
+    const bool laugh = e == "laughing" || e == "funny";
+    const bool happy = e == "happy" || e == "smile" || laugh;
+    const bool sad = e == "sad" || e == "crying";
+    const bool surprise = e == "surprised" || e == "shocked";
+    const bool love = e == "loving" || e == "love" || e == "heart" || e == "kissy";
+    const bool think = e == "thinking" || e == "thinking_face";
+    const bool confused = e == "confused" || e == "embarrassed";
+    const bool blink = tick % 59 >= 56;
+    const int gaze[] = {0,0,0,-4,-4,0,0,4,4,0};
+    int dx = sleepy ? 0 : angry ? int(tick % 3) - 1 : gaze[(tick / 12) % 10];
+    auto shape = [](lv_obj_t* obj, int x, int y, int w, int h, int r, bool lit = true) {
+        lv_obj_set_pos(obj, x, y);
+        lv_obj_set_size(obj, w, h);
+        lv_obj_set_style_radius(obj, r, 0);
+        lv_obj_set_style_bg_color(obj, lit ? lv_color_white() : lv_color_black(), 0);
+        lv_obj_remove_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    };
+    for (auto detail : details_) lv_obj_add_flag(detail, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(mouth_, LV_OBJ_FLAG_HIDDEN);
+    int h = sleepy || blink ? 3 : sad ? 19 : surprise || listening ? 34 : happy ? 21 : 30;
+    int w = surprise ? 25 : 33;
+    int x1 = 36 - w/2 + dx, x2 = 92 - w/2 + dx;
+    int y = 17 - h/2;
+    shape(eye_left_, x1, y, w, h, std::min(8,h/2));
+    int rh = (!blink && !sleepy && (think || confused)) ? 16 : h;
+    shape(eye_right_, x2, 17-rh/2, w, rh, std::min(8,rh/2));
+    if (!blink && !sleepy && angry) {
+        // Stepped inward slopes and separate furrowed eyebrows.
+        shape(eye_left_, x1, 5, 33, 26, 5);
+        shape(eye_right_, x2, 5, 33, 26, 5);
+        for (int i=0;i<4;i++) {
+            shape(details_[i], x1+i*8, 4, 9, 3+i*3, 0, false);
+            shape(details_[4+i], x2+i*8, 4, 9, 12-i*3, 0, false);
+            shape(details_[8+i], x1+i*8, i*2, 8, 2, 0);
+            shape(details_[12+i], x2+i*8, (3-i)*2, 8, 2, 0);
+        }
+    } else if (!blink && !sleepy && love) {
+        for (int j=0;j<2;j++) {
+            int x = j ? x2 : x1;
+            lv_obj_add_flag(j ? eye_right_ : eye_left_, LV_OBJ_FLAG_HIDDEN);
+            int k=j*6;
+            shape(details_[k],x,5,18,18,9);
+            shape(details_[k+1],x+15,5,18,18,9);
+            for(int i=0;i<4;i++) shape(details_[k+2+i],x+3+i*3,19+i*4,27-i*6,5,1);
+        }
+    } else if (!blink && !sleepy && happy) {
+        shape(details_[0],x1+5,y+8,w-10,16,8,false);
+        shape(details_[1],x2+5,y+8,w-10,16,8,false);
+    }
+    if (speaking || laugh) {
+        const int heights[] = {3,7,11,5,9,4,8};
+        int mh=heights[tick%7];
+        shape(mouth_,54,40-mh/2,20,mh,mh/2);
+    } else if (sleepy) {
+        int z= int(tick%8)/2;
+        shape(details_[0],108,3-z,8,2,0);
+        shape(details_[1],111,5-z,3,3,0);
+        shape(details_[2],108,8-z,8,2,0);
+    } else if (surprise) {
+        shape(mouth_,59,35,10,12,5);
+    } else if (think || confused) {
+        for(int i=0;i<3;i++) if(int(tick/4%4)>=i) shape(details_[i],53+i*9,40,4,4,2);
+    } else if (listening) {
+        for(int i=0;i<5;i++) {int mh=3+int((tick+i*3)%8); shape(details_[i],50+i*6,40-mh/2,3,mh,1);}
+    } else if (happy || love || sad || angry) {
+        shape(mouth_,55,39,18,5,2);
+        if (!angry) shape(details_[15],57,sad?42:36,14,5,2,false);
+    }
+}
+
 bool OledDisplay::SetEmotion(const char* emotion) {
     auto lvgl_theme = static_cast<LvglTheme*>(current_theme_);
+    if (emotion == nullptr) emotion = "neutral";
     const char* utf8 = noto_emoji_get_utf8(emotion);
     const lv_font_t* emotion_font = lvgl_theme->emoji_font()->font();
     if (utf8 == nullptr) {
@@ -419,6 +541,7 @@ bool OledDisplay::SetEmotion(const char* emotion) {
         emotion_font = lvgl_theme->large_icon_font()->font();
     }
     DisplayLockGuard lock(this);
+    face_emotion_ = emotion ? emotion : "neutral";
     if (emotion_label_ == nullptr) {
         return false;
     }
@@ -431,7 +554,7 @@ bool OledDisplay::SetEmotion(const char* emotion) {
     // not the emotion that was asked for.
     lv_obj_set_style_text_font(emotion_label_, lvgl_theme->emoji_font()->font(), 0);
     lv_label_set_text(emotion_label_, NOTO_EMOJI_NEUTRAL);
-    return false;
+    return face_ && (face_emotion_ == "thinking" || face_emotion_ == "confused" || face_emotion_ == "loving" || face_emotion_ == "sleepy");
 }
 
 void OledDisplay::SetTheme(Theme* theme) {
@@ -445,6 +568,7 @@ void OledDisplay::SetTheme(Theme* theme) {
 }
 
 void OledDisplay::SetPowerSaveMode(bool on) {
+    { DisplayLockGuard lock(this); power_save_ = on; }
     if (panel_) {
         // NVS key names are limited to 15 characters (NVS_KEY_NAME_MAX_SIZE
         // includes the null terminator), so keep the key on a constant that
