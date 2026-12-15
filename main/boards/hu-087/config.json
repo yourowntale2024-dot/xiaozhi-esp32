@@ -1,10 +1,12 @@
 {
-    "type": "hu-087",
+    "type": "bread-compact-wifi",
     "target": "esp32s3",
     "builds": [
         {
-            "name": "hu-087",
-            "sdkconfig_append": []
+            "name": "bread-compact-wifi",
+            "sdkconfig_append": [
+                "CONFIG_OLED_SSD1306_128X64=y"
+            ]
         }
     ]
 }
