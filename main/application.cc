@@ -710,6 +710,7 @@ void Application::InitializeProtocol() {
             auto emotion = cJSON_GetObjectItem(root, "emotion");
             if (cJSON_IsString(emotion)) {
                 Schedule([display, emotion_str = std::string(emotion->valuestring)]() {
+                    ESP_LOGI(TAG, "Server emotion: %s", emotion_str.c_str());
                     display->SetEmotion(emotion_str.c_str());
                 });
             }
@@ -1064,7 +1065,7 @@ void Application::HandleStateChangedEvent() {
             break;
         case kDeviceStateListening:
             display->SetStatus(Lang::Strings::LISTENING);
-            display->SetEmotion("neutral");
+            // Preserve the last server-selected emotion between conversation turns.
 
             // Make sure the audio processor is running
             if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
