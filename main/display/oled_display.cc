@@ -355,6 +355,9 @@ void OledDisplay::SetupUI_128x64() {
     eye_right_ = make_shape();
     mouth_ = make_shape();
     for (auto& detail : details_) detail = make_shape();
+    for (auto& run : flag_runs_) run = make_shape();
+    for (auto& run : mouth_runs_) run = make_shape();
+    for (auto& run : cheek_runs_) run = make_shape();
     face_wifi_ = lv_label_create(face_);
     lv_obj_set_style_text_font(face_wifi_, icon_font, 0);
     lv_obj_set_style_text_color(face_wifi_, lv_color_white(), 0);
@@ -475,6 +478,11 @@ void OledDisplay::ShowLocalReaction(int reaction) {
     idle_since_ = reaction_since_;
     was_sleepy_ = false;
     waking_ = false;
+    Application::GetInstance().Schedule([reaction]() {
+        auto& app = Application::GetInstance();
+        if (app.GetDeviceState() != kDeviceStateIdle) return;
+        app.PlaySound(reaction == 1 ? Lang::Sounds::OGG_TICKLE : reaction == 2 ? Lang::Sounds::OGG_TICKLE_BIG : Lang::Sounds::OGG_LOVE);
+    });
 }
 
 void OledDisplay::UpdateFace() {
@@ -506,6 +514,14 @@ void OledDisplay::UpdateFace() {
     const std::string e = local_reaction_ == 3 ? "loving" : local_reaction_ ? "laughing" : face_emotion_;
     const bool sleepy = idle && now - idle_since_ >= 60000;
     const bool closing = idle && !sleepy && now - idle_since_ >= 59000;
+    if (sleepy && !sleep_sound_played_) {
+        sleep_sound_played_ = true;
+        Application::GetInstance().Schedule([]() {
+            auto& app=Application::GetInstance();
+            if(app.GetDeviceState()==kDeviceStateIdle) app.PlaySound(Lang::Sounds::OGG_SLEEPY);
+        });
+    }
+    if (!sleepy) sleep_sound_played_ = false;
     was_sleepy_ = sleepy || closing;
     if (waking_ && now - wake_since_ >= 900) waking_ = false;
     if (face_wifi_) {
@@ -526,7 +542,7 @@ void OledDisplay::UpdateFace() {
     const bool confused = e == "confused" || e == "embarrassed";
     const bool blink = boot ? (lv_tick_get() - face_start_ < 320) : (tick % 137 == 35 || tick % 137 == 36 || tick % 137 == 91 || tick % 137 == 92);
     const int gaze[] = {0,0,0,-4,-4,0,0,4,4,0};
-    int dx = sleepy ? 0 : intense ? (int(tick % 4) - 2) * 3 : angry ? int(tick % 3) - 1 : gaze[(tick / 12) % 10];
+    int dx = sleepy ? 0 : intense ? (int(tick % 4) - 2) * 2 : laugh ? int(tick % 3)-1 : angry ? int(tick % 3) - 1 : gaze[(tick / 12) % 10];
     auto shape = [](lv_obj_t* obj, int x, int y, int w, int h, int r, bool lit = true) {
         lv_obj_set_pos(obj, x, y + 13);
         lv_obj_set_size(obj, w, h);
@@ -535,8 +551,11 @@ void OledDisplay::UpdateFace() {
         lv_obj_remove_flag(obj, LV_OBJ_FLAG_HIDDEN);
     };
     for (auto detail : details_) lv_obj_add_flag(detail, LV_OBJ_FLAG_HIDDEN);
+    for (auto run : flag_runs_) lv_obj_add_flag(run, LV_OBJ_FLAG_HIDDEN);
+    for (auto run : mouth_runs_) lv_obj_add_flag(run, LV_OBJ_FLAG_HIDDEN);
+    for (auto run : cheek_runs_) lv_obj_add_flag(run, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(mouth_, LV_OBJ_FLAG_HIDDEN);
-    int h = sleepy || blink ? 3 : sad ? 19 : surprise ? 34 : happy ? 21 : listening ? 34 : 30;
+    int h = sleepy || blink ? 3 : sad ? 19 : surprise ? 34 : happy ? 30 : listening ? 34 : 30;
     if (closing) h = std::max(3, 30 - int((now-idle_since_-59000)*27/1000));
     if (waking_ || boot) h = std::min(30, 3 + int((now-(waking_ ? wake_since_ : face_start_))*27/900));
     int w = surprise ? 25 : 33;
@@ -564,20 +583,16 @@ void OledDisplay::UpdateFace() {
             shape(details_[k+1],x+15,5,18,18,9);
             for(int i=0;i<4;i++) shape(details_[k+2+i],x+3+i*3,19+i*4,27-i*6,5,1);
         }
-    } else if (!blink && !sleepy && !closing && !waking_ && !boot && happy) {
-        shape(details_[0],x1+5,y+8,w-10,16,8,false);
-        shape(details_[1],x2+5,y+8,w-10,16,8,false);
     }
     if (flag_active_ && now - flag_since_ >= 5000) flag_active_ = false;
     if (flag_active_) {
         for (auto detail : details_) lv_obj_add_flag(detail, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(mouth_, LV_OBJ_FLAG_HIDDEN);
-        shape(eye_left_, 25, -1, 42, 42, 21);
-        shape(eye_right_, 35, 3, 34, 34, 17, false);
-        // Five-point star, rasterized into horizontal runs using existing shapes.
-        const int left[15] = {82,82,81,81,74,76,78,79,79,78,78,77,77,77,76};
-        const int right[15]= {83,83,84,84,91,89,87,86,86,87,87,88,88,88,89};
-        for(int i=0;i<15;i++) shape(details_[i],left[i],12+i,right[i]-left[i]+1,1,0);
+        shape(eye_left_, 21, -6, 50, 50, 25);
+        shape(eye_right_, 32, -1, 40, 40, 20, false);
+        static const int runs[][3] = {{78,7,1},{78,8,2},{78,9,2},{78,10,3},{78,11,4},{92,11,1},{78,12,5},{89,12,3},{78,13,5},{86,13,5},{78,14,13},{78,15,12},{78,16,11},{75,17,13},{72,18,16},{69,19,18},{74,20,14},{78,21,11},{78,22,12},{78,23,12},{78,24,5},{86,24,5},{78,25,5},{89,25,3},{78,26,4},{92,26,1},{78,27,3},{78,28,2},{78,29,2},{78,30,1}};
+        for (unsigned i=0;i<sizeof(runs)/sizeof(runs[0]);++i)
+            shape(flag_runs_[i],runs[i][0],runs[i][1],runs[i][2],1,0);
         return;
     }
     if (sleepy) {
@@ -588,10 +603,18 @@ void OledDisplay::UpdateFace() {
     } else if (waking_) {
         shape(mouth_,59,35,10,12,5);
     } else if ((speaking || notifying || laugh) && local_reaction_ != 3) {
-        const int heights[] = {3,7,11,5,9,4,8};
-        int mh=heights[tick%7] + (intense ? 5 : 0);
-        int mw = intense ? 30 : 20;
-        shape(mouth_,64-mw/2,40-mh/2,mw,mh,mh/2);
+        // Wide cartoon mouth, below eyes; horizontal raster rows.
+        const int heights[] = {5,8,12,7,10,6,9};
+        int mh = heights[tick%7] + (intense ? 2 : 0);
+        int mw = 32;
+        for (int row=0; row<mh; ++row) {
+            float t = float(row)/float(mh);
+            int inset = int(15*t*t);
+            shape(mouth_runs_[row],64-mw/2+inset+ (laugh?dx:0),33+row,mw-2*inset,1,0);
+        }
+        if (local_reaction_ == 1 || intense) {
+            for(int i=0;i<4;++i) shape(cheek_runs_[i], (i<2?15+i*6:97+(i-2)*6)+dx,31+(i%2)*2,4,2,1);
+        }
 
     } else if (surprise) {
         shape(mouth_,59,35,10,12,5);
@@ -599,7 +622,9 @@ void OledDisplay::UpdateFace() {
         for(int i=0;i<3;i++) if(int(tick/4%4)>=i) shape(details_[i],53+i*9,40,4,4,2);
     } else if (listening && !happy && !love && !sad && !angry) {
         for(int i=0;i<5;i++) {int mh=3+int((tick+i*3)%8); shape(details_[i],50+i*6,40-mh/2,3,mh,1);}
-    } else if (happy || love || sad || angry) {
+    } else if (happy) {
+        for(int i=0;i<7;++i) shape(mouth_runs_[i],48+i*2,34+i,32-i*4,1,0);
+    } else if (love || sad || angry) {
         shape(mouth_,55,39,18,5,2);
         if (!angry) shape(details_[15],57,sad?42:36,14,5,2,false);
     }
@@ -615,7 +640,21 @@ bool OledDisplay::SetEmotion(const char* emotion) {
         emotion_font = lvgl_theme->large_icon_font()->font();
     }
     DisplayLockGuard lock(this);
-    face_emotion_ = emotion ? emotion : "neutral";
+    const std::string next = emotion ? emotion : "neutral";
+    if (next != face_emotion_ && Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+        Application::GetInstance().Schedule([next]() {
+            auto& app=Application::GetInstance();
+            if(app.GetDeviceState()!=kDeviceStateIdle) return;
+            if(next=="happy" || next=="smile") app.PlaySound(Lang::Sounds::OGG_HAPPY);
+            else if(next=="laughing" || next=="funny") app.PlaySound(Lang::Sounds::OGG_LAUGH);
+            else if(next=="sad" || next=="crying") app.PlaySound(Lang::Sounds::OGG_SAD);
+            else if(next=="angry" || next=="annoyed") app.PlaySound(Lang::Sounds::OGG_ANGRY);
+            else if(next=="surprised" || next=="shocked") app.PlaySound(Lang::Sounds::OGG_SURPRISED);
+            else if(next=="loving" || next=="love" || next=="heart" || next=="kissy") app.PlaySound(Lang::Sounds::OGG_LOVE);
+            else if(next=="confused" || next=="embarrassed") app.PlaySound(Lang::Sounds::OGG_CONFUSED);
+        });
+    }
+    face_emotion_ = next;
     if (emotion_label_ == nullptr) {
         return false;
     }
