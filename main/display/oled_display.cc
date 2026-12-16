@@ -467,6 +467,16 @@ void OledDisplay::SetupUI_128x32() {
                                    LV_PART_MAIN);
 }
 
+void OledDisplay::ShowLocalReaction(int reaction) {
+    DisplayLockGuard lock(this);
+    if (!face_ || reaction < 1 || reaction > 3) return;
+    local_reaction_ = reaction;
+    reaction_since_ = lv_tick_get();
+    idle_since_ = reaction_since_;
+    was_sleepy_ = false;
+    waking_ = false;
+}
+
 void OledDisplay::UpdateFace() {
     if (!face_) return;
     const auto state = Application::GetInstance().GetDeviceState();
@@ -491,7 +501,9 @@ void OledDisplay::UpdateFace() {
     lv_obj_remove_flag(face_, LV_OBJ_FLAG_HIDDEN);
     const unsigned tick = now / 80;
     const bool boot = now - face_start_ < 960;
-    const auto& e = face_emotion_;
+    if (local_reaction_ && now - reaction_since_ >= (local_reaction_ == 1 ? 3000u : 5000u)) local_reaction_ = 0;
+    const bool intense = local_reaction_ == 2;
+    const std::string e = local_reaction_ == 3 ? "loving" : local_reaction_ ? "laughing" : face_emotion_;
     const bool sleepy = idle && now - idle_since_ >= 60000;
     const bool closing = idle && !sleepy && now - idle_since_ >= 59000;
     was_sleepy_ = sleepy || closing;
@@ -510,11 +522,11 @@ void OledDisplay::UpdateFace() {
     const bool sad = e == "sad" || e == "crying";
     const bool surprise = e == "surprised" || e == "shocked";
     const bool love = e == "loving" || e == "love" || e == "heart" || e == "kissy";
-    const bool think = connecting || e == "thinking" || e == "thinking_face";
+    const bool think = (!local_reaction_ && connecting) || e == "thinking" || e == "thinking_face";
     const bool confused = e == "confused" || e == "embarrassed";
     const bool blink = boot ? (lv_tick_get() - face_start_ < 320) : (tick % 137 == 35 || tick % 137 == 36 || tick % 137 == 91 || tick % 137 == 92);
     const int gaze[] = {0,0,0,-4,-4,0,0,4,4,0};
-    int dx = sleepy ? 0 : angry ? int(tick % 3) - 1 : gaze[(tick / 12) % 10];
+    int dx = sleepy ? 0 : intense ? (int(tick % 4) - 2) * 3 : angry ? int(tick % 3) - 1 : gaze[(tick / 12) % 10];
     auto shape = [](lv_obj_t* obj, int x, int y, int w, int h, int r, bool lit = true) {
         lv_obj_set_pos(obj, x, y + 13);
         lv_obj_set_size(obj, w, h);
@@ -575,10 +587,11 @@ void OledDisplay::UpdateFace() {
         shape(details_[2],99,8-z,8,2,0);
     } else if (waking_) {
         shape(mouth_,59,35,10,12,5);
-    } else if (speaking || notifying || laugh) {
+    } else if ((speaking || notifying || laugh) && local_reaction_ != 3) {
         const int heights[] = {3,7,11,5,9,4,8};
-        int mh=heights[tick%7];
-        shape(mouth_,54,40-mh/2,20,mh,mh/2);
+        int mh=heights[tick%7] + (intense ? 5 : 0);
+        int mw = intense ? 30 : 20;
+        shape(mouth_,64-mw/2,40-mh/2,mw,mh,mh/2);
 
     } else if (surprise) {
         shape(mouth_,59,35,10,12,5);
