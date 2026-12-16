@@ -26,10 +26,14 @@ private:
     lv_obj_t* eye_right_ = nullptr;
     lv_obj_t* mouth_ = nullptr;
     lv_obj_t* details_[16] = {};
+    lv_obj_t* flag_runs_[64] = {};
+    lv_obj_t* mouth_runs_[16] = {};
+    lv_obj_t* cheek_runs_[4] = {};
     lv_timer_t* face_timer_ = nullptr;
     std::string face_emotion_ = "neutral";
     int local_reaction_ = 0;
     uint32_t reaction_since_ = 0;
+    bool sleep_sound_played_ = false;
     bool power_save_ = false;
     void UpdateFace();
     virtual bool Lock(int timeout_ms = 0) override;
