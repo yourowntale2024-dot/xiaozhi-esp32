@@ -3,6 +3,7 @@
 #include <cstring>
 #include <esp_wifi.h>
 #include <cmath>
+#include <esp_random.h>
 #include "assets/lang_config.h"
 #include "lvgl_font.h"
 #include "lvgl_theme.h"
@@ -366,7 +367,7 @@ void OledDisplay::SetupUI_128x64() {
     face_start_ = lv_tick_get();
     face_timer_ = lv_timer_create([](lv_timer_t* timer) {
         static_cast<OledDisplay*>(lv_timer_get_user_data(timer))->UpdateFace();
-    }, 80, this);
+    }, 50, this);
 
     low_battery_popup_ = lv_obj_create(screen);
     lv_obj_set_scrollbar_mode(low_battery_popup_, LV_SCROLLBAR_MODE_OFF);
@@ -534,9 +535,29 @@ void OledDisplay::UpdateFace() {
     const bool love = e == "loving" || e == "love" || e == "heart" || e == "kissy";
     const bool think = (!local_reaction_ && connecting) || e == "thinking" || e == "thinking_face";
     const bool confused = e == "confused" || e == "embarrassed";
-    const bool blink = boot ? (lv_tick_get() - face_start_ < 320) : (tick % 137 == 35 || tick % 137 == 36 || tick % 137 == 91 || tick % 137 == 92);
-    const int gaze[] = {0,0,0,-4,-4,0,0,4,4,0};
-    int dx = sleepy ? 0 : intense ? (int(tick % 4) - 2) * 2 : laugh ? int(tick % 3)-1 : angry ? int(tick % 3) - 1 : gaze[(tick / 12) % 10];
+    // Independent animation timing; preserve the original effect cadence.
+    static uint32_t next_blink = 0, blink_start = 0, gaze_start = 0;
+    static bool blinking = false;
+    static int gaze_from = 0, gaze_to = 0;
+    if (!next_blink) next_blink = now + 1800 + esp_random() % 2400;
+    if (!blinking && int32_t(now - next_blink) >= 0) {
+        blinking = true; blink_start = now;
+    }
+    if (blinking && now - blink_start >= 250) {
+        blinking = false; next_blink = now + 1800 + esp_random() % 4200;
+    }
+    float openness = blinking ? std::fabs(float(now-blink_start)/125.0f-1.0f) : 1.0f;
+    const bool blink = blinking && openness < 0.65f;
+    if (now - gaze_start >= 2200) {
+        gaze_from = gaze_to;
+        gaze_to = int(esp_random()%11)-5;
+        gaze_start = now;
+    }
+    float g = std::min(1.0f, float(now-gaze_start)/350.0f);
+    g = g*g*(3.0f-2.0f*g);
+    int dx = sleepy ? 0 : intense ? int(std::sin(now*0.035f)*4) :
+        laugh || angry ? int(std::sin(now*0.025f)*2) :
+        int(std::lround(gaze_from+(gaze_to-gaze_from)*g));
     auto shape = [](lv_obj_t* obj, int x, int y, int w, int h, int r, bool lit = true) {
         lv_obj_set_pos(obj, x, y + 13);
         lv_obj_set_size(obj, w, h);
@@ -549,10 +570,16 @@ void OledDisplay::UpdateFace() {
     for (auto run : mouth_runs_) lv_obj_add_flag(run, LV_OBJ_FLAG_HIDDEN);
     for (auto run : cheek_runs_) lv_obj_add_flag(run, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(mouth_, LV_OBJ_FLAG_HIDDEN);
-    int h = sleepy || blink ? 3 : sad ? 19 : surprise ? 34 : happy ? 30 : listening ? 34 : 30;
+    int target_h = sleepy ? 3 : sad ? 19 : surprise ? 34 : happy ? 30 : listening ? 34 : 30;
+    static float smooth_h = 30.0f;
+    smooth_h += (target_h-smooth_h)*0.22f;
+    int h = std::max(3, int(std::lround(smooth_h * openness)));
+    if (sleepy) h = 3 + int((1.0f+std::sin(now*0.002f))*1.5f);
     if (closing) h = std::max(3, 30 - int((now-idle_since_-59000)*27/1000));
     if (waking_ || boot) h = std::min(30, 3 + int((now-(waking_ ? wake_since_ : face_start_))*27/900));
-    int w = surprise ? 25 : 33;
+    static float smooth_w = 33.0f;
+    smooth_w += ((surprise ? 25.0f : 33.0f)-smooth_w)*0.22f;
+    int w = int(std::lround(smooth_w));
     int x1 = 36 - w/2 + dx, x2 = 92 - w/2 + dx;
     int y = 17 - h/2;
     shape(eye_left_, x1, y, w, h, std::min(8,h/2));
@@ -573,9 +600,16 @@ void OledDisplay::UpdateFace() {
             int x = j ? x2 : x1;
             lv_obj_add_flag(j ? eye_right_ : eye_left_, LV_OBJ_FLAG_HIDDEN);
             int k=j*6;
-            shape(details_[k],x,5,18,18,9);
-            shape(details_[k+1],x+15,5,18,18,9);
-            for(int i=0;i<4;i++) shape(details_[k+2+i],x+3+i*3,19+i*4,27-i*6,5,1);
+            float pulse = 0.94f + 0.06f*std::sin(now*0.008f);
+            auto heart = [&](lv_obj_t* obj,int px,int py,int pw,int ph,int r) {
+                shape(obj,x+16+int(std::lround((px-16)*pulse)),
+                    17+int(std::lround((py-17)*pulse)),
+                    std::max(1,int(std::lround(pw*pulse))),
+                    std::max(1,int(std::lround(ph*pulse))),r);
+            };
+            heart(details_[k],0,5,18,18,9);
+            heart(details_[k+1],15,5,18,18,9);
+            for(int i=0;i<4;i++) heart(details_[k+2+i],3+i*3,19+i*4,27-i*6,5,1);
         }
     }
     if (flag_active_ && now - flag_since_ >= 5000) flag_active_ = false;
@@ -598,8 +632,8 @@ void OledDisplay::UpdateFace() {
         shape(mouth_,59,35,10,12,5);
     } else if ((speaking || notifying || laugh) && local_reaction_ != 3) {
         // Wide cartoon mouth, below eyes; horizontal raster rows.
-        const int heights[] = {5,8,12,7,10,6,9};
-        int mh = heights[tick%7] + (intense ? 2 : 0);
+        float wave = 0.5f + 0.5f*std::sin(now*0.019f);
+        int mh = 5 + int(std::lround(7*wave)) + (intense ? 2 : 0);
         int mw = 32;
         for (int row=0; row<mh; ++row) {
             float t = float(row)/float(mh);
