@@ -524,7 +524,7 @@ void OledDisplay::UpdateFace() {
     };
     for (auto detail : details_) lv_obj_add_flag(detail, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(mouth_, LV_OBJ_FLAG_HIDDEN);
-    int h = sleepy || blink ? 3 : sad ? 19 : surprise || listening ? 34 : happy ? 21 : 30;
+    int h = sleepy || blink ? 3 : sad ? 19 : surprise ? 34 : happy ? 21 : listening ? 34 : 30;
     if (closing) h = std::max(3, 30 - int((now-idle_since_-59000)*27/1000));
     if (waking_ || boot) h = std::min(30, 3 + int((now-(waking_ ? wake_since_ : face_start_))*27/900));
     int w = surprise ? 25 : 33;
@@ -584,7 +584,7 @@ void OledDisplay::UpdateFace() {
         shape(mouth_,59,35,10,12,5);
     } else if (think || confused) {
         for(int i=0;i<3;i++) if(int(tick/4%4)>=i) shape(details_[i],53+i*9,40,4,4,2);
-    } else if (listening) {
+    } else if (listening && !happy && !love && !sad && !angry) {
         for(int i=0;i<5;i++) {int mh=3+int((tick+i*3)%8); shape(details_[i],50+i*6,40-mh/2,3,mh,1);}
     } else if (happy || love || sad || angry) {
         shape(mouth_,55,39,18,5,2);
