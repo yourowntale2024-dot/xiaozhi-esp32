@@ -98,6 +98,9 @@ void Application::Initialize() {
     };
     audio_service_.SetCallbacks(callbacks);
 
+    // Haci Abi V5.3 - Besmele startup sound
+    audio_service_.PlaySound(Lang::Sounds::OGG_BISMILLAH);
+
     // Load local fonts, images and speech models before starting the network. A pending
     // update must finish first: these resources can reference the partition being rewritten.
     {
