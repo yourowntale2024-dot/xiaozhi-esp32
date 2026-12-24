@@ -21,6 +21,33 @@
 
 #define TAG "OledDisplay"
 
+namespace {
+// Only one OLED face exists on this board. Access is serialized by DisplayLockGuard
+// (message/emotion callbacks) and the LVGL task (face timer).
+struct HaciSleepRequest {
+    bool pending=false, active=false;
+    uint32_t requested_at=0;
+    void Request(uint32_t now) { pending=true; requested_at=now; }
+    void Cancel() { pending=active=false; }
+};
+HaciSleepRequest haci_sleep;
+bool IsSleepEmotion(const std::string& e) {
+    return e=="sleepy" || e=="sleeping" || e=="asleep" || e=="sleep";
+}
+bool IsSleepCommand(std::string cmd) {
+    for(auto& c:cmd) if(c>='A' && c<='Z') c=char(c-'A'+'a');
+    const auto first=cmd.find_first_not_of(" \t\r\n");
+    if(first==std::string::npos) return false;
+    cmd.erase(0,first);
+    const auto last=cmd.find_last_not_of(" \t\r\n.!?,");
+    if(last==std::string::npos) return false;
+    cmd.erase(last+1);
+    return cmd=="uyku moduna geç" || cmd=="uyku moduna gec" ||
+           cmd=="uykuya geç" || cmd=="uykuya gec" ||
+           cmd=="uyku moduna gir" || cmd=="uyu" || cmd=="hadi uyu";
+}
+}
+
 LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
 LV_FONT_DECLARE(BUILTIN_ICON_FONT);
 LV_FONT_DECLARE(font_material_symbols_30_1);
@@ -166,6 +193,8 @@ void OledDisplay::SetChatMessage(const char* role, const char* content) {
         std::strcmp(lv_label_get_text(status_label_), Lang::Strings::ERROR) == 0;
     if (role && content && std::strcmp(role, "user") == 0) {
         std::string cmd(content);
+        if(IsSleepCommand(cmd)) haci_sleep.Request(lv_tick_get());
+        else {haci_sleep.Cancel(); idle_since_=lv_tick_get();}
         if (cmd == "Türk ol" || cmd == "Türk ol!" || cmd == "Türk ol." || cmd == "türk ol" || cmd == "türk ol!" || cmd == "türk ol.") {
             flag_since_ = lv_tick_get();
             flag_active_ = true;
@@ -475,6 +504,8 @@ void OledDisplay::SetupUI_128x32() {
 void OledDisplay::ShowLocalReaction(int reaction) {
     DisplayLockGuard lock(this);
     if (!face_ || reaction < 1 || reaction > 3) return;
+    haci_sleep.Cancel();
+    if(IsSleepEmotion(face_emotion_)) face_emotion_="neutral";
     local_reaction_ = reaction;
     reaction_since_ = lv_tick_get();
     idle_since_ = reaction_since_;
@@ -494,7 +525,10 @@ void OledDisplay::UpdateFace() {
     const bool idle = state == kDeviceStateIdle;
     const uint32_t now = lv_tick_get();
     if (idle && !was_idle_) idle_since_ = now;
-    if (!idle && was_sleepy_) { wake_since_ = now; waking_ = true; }
+    if (!idle && was_sleepy_) {
+        wake_since_=now; waking_=true; haci_sleep.active=false;
+        if(IsSleepEmotion(face_emotion_)) face_emotion_="neutral";
+    }
     was_idle_ = idle;
     const bool listening = state == kDeviceStateListening;
     const bool speaking = state == kDeviceStateSpeaking;
@@ -514,19 +548,25 @@ void OledDisplay::UpdateFace() {
     const bool boot = now - face_start_ < 960;
     if (local_reaction_ && now - reaction_since_ >= (local_reaction_ == 1 ? 3000u : 5000u)) local_reaction_ = 0;
     const bool intense = local_reaction_ == 2;
-    // Motion reactions are local and never interrupt a conversation or gesture.
+    if(haci_sleep.pending && now-haci_sleep.requested_at>120000) haci_sleep.pending=false;
+    if(idle && !boot && !local_reaction_ && !flag_active_ && haci_sleep.pending) {
+        haci_sleep.active=true; haci_sleep.pending=false;
+    }
+    // Sleep only follows conversation/touch inactivity, not unreliable IMU samples.
+    // On sleep, ignore motion faces until a real conversation or touch wakes the robot.
+    const bool sleepy = idle && !boot && !local_reaction_ && !flag_active_ &&
+        (haci_sleep.active || now-idle_since_>=60000);
+    const bool closing = idle && !boot && !local_reaction_ && !flag_active_ &&
+        !sleepy && now-idle_since_>=59000;
     using MF = haci::Face;
-    const MF motion = idle && !boot && !local_reaction_ && !flag_active_
+    const MF motion = idle && !boot && !local_reaction_ && !flag_active_ && !sleepy && !closing
         ? haci::current.load() : MF::normal;
-    if (motion != MF::normal) idle_since_ = now;
     std::string e = local_reaction_ == 3 ? "loving" : local_reaction_ ? "laughing" : face_emotion_;
     if (motion == MF::happy) e = "happy";
     if (motion == MF::angry) e = "angry";
     if (motion == MF::surprised) e = "surprised";
     if (motion == MF::left || motion == MF::right || motion == MF::dizzy ||
         motion == MF::pain || motion == MF::curious || motion == MF::afraid) e = "neutral";
-    const bool sleepy = idle && now - idle_since_ >= 60000;
-    const bool closing = idle && !sleepy && now - idle_since_ >= 59000;
     if (sleepy && !sleep_sound_played_) {
         sleep_sound_played_ = true;
         Application::GetInstance().Schedule([]() {
@@ -631,7 +671,7 @@ void OledDisplay::UpdateFace() {
     int h = std::max(3, int(std::lround(smooth_h * openness)));
     if (sleepy) h = 3 + int((1.0f+std::sin(now*0.002f))*1.5f);
     if (closing) h = std::max(3, 30 - int((now-idle_since_-59000)*27/1000));
-    if (waking_ || boot) h = std::min(30, 3 + int((now-(waking_ ? wake_since_ : face_start_))*27/900));
+    if (!sleepy && !closing && (waking_ || boot)) h = std::min(30, 3 + int((now-(waking_ ? wake_since_ : face_start_))*27/900));
     static float smooth_w = 33.0f;
     smooth_w += ((surprise ? 25.0f : 33.0f)-smooth_w)*0.22f;
     int w = int(std::lround(smooth_w));
@@ -698,10 +738,15 @@ void OledDisplay::UpdateFace() {
         return;
     }
     if (sleepy) {
-        int z = int(tick%8)/2;
-        shape(details_[0],99,3-z,8,2,0);
-        shape(details_[1],102,5-z,3,3,0);
-        shape(details_[2],99,8-z,8,2,0);
+        const int rise=int((tick/2)%4);
+        // Two animated Z glyphs drawn directly with existing pixel objects.
+        for(int i=0;i<2;++i) {
+            const int x=95+i*15, zy=(i==0?4:0)-rise;
+            shape(details_[i*5],x,zy,8,2,0);
+            shape(details_[i*5+1],x+4,zy+2,3,2,0);
+            shape(details_[i*5+2],x+2,zy+4,3,2,0);
+            shape(details_[i*5+3],x,zy+6,8,2,0);
+        }
     } else if (waking_) {
         shape(mouth_,59,35,10,12,5);
     } else if ((speaking || notifying || laugh) && local_reaction_ != 3) {
@@ -743,6 +788,7 @@ bool OledDisplay::SetEmotion(const char* emotion) {
     }
     DisplayLockGuard lock(this);
     const std::string next = emotion ? emotion : "neutral";
+    if(IsSleepEmotion(next)) haci_sleep.Request(lv_tick_get());
     if (next != face_emotion_ && Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
         Application::GetInstance().Schedule([next]() {
             auto& app=Application::GetInstance();
@@ -769,7 +815,7 @@ bool OledDisplay::SetEmotion(const char* emotion) {
     // not the emotion that was asked for.
     lv_obj_set_style_text_font(emotion_label_, lvgl_theme->emoji_font()->font(), 0);
     lv_label_set_text(emotion_label_, NOTO_EMOJI_NEUTRAL);
-    return face_ && (face_emotion_ == "thinking" || face_emotion_ == "confused" || face_emotion_ == "loving" || face_emotion_ == "sleepy");
+    return face_ && (face_emotion_ == "thinking" || face_emotion_ == "confused" || face_emotion_ == "loving" || IsSleepEmotion(face_emotion_));
 }
 
 void OledDisplay::SetTheme(Theme* theme) {
