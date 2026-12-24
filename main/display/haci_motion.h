@@ -7,7 +7,13 @@ namespace haci {
 enum class Face { normal,left,right,happy,dizzy,angry,surprised,pain,curious,afraid };
 inline std::atomic<Face> current{Face::normal};
 
-// One upright stationary calibration per power-up. Never learn negative Z.
+// Actual mounting: robot upright raw Z is negative (Dec 24 serial log).
+// Proper 180-degree rotation about X, preserving a right-handed coordinate frame.
+inline void orient_mounted(float& b,float& c,float& v,float& w) {
+    b=-b;c=-c;v=-v;w=-w;
+}
+
+// One upright stationary calibration per power-up, AFTER mounting correction.
 struct Calibration {
     bool ready=false;
     int n=0;
@@ -22,14 +28,14 @@ struct Calibration {
         const float gyro=std::sqrt(u*u+v*v+w*w);
         if(c<.80f || std::fabs(a)>.25f || std::fabs(b)>.25f ||
            norm<.78f || norm>1.25f || gyro>12.f) {reset();return false;}
-        if(n && (now-last>100 || std::fabs(a-prev[0])>.035f ||
-                 std::fabs(b-prev[1])>.035f || std::fabs(c-prev[2])>.035f)) reset();
+        if(n && (now-last>160 || std::fabs(a-prev[0])>.06f ||
+                 std::fabs(b-prev[1])>.06f || std::fabs(c-prev[2])>.06f)) reset();
         if(!n) since=now;
         prev[0]=a;prev[1]=b;prev[2]=c;last=now;
         const float values[]={a,b,c,u,v,w};
         for(int i=0;i<6;++i)sum[i]+=values[i];
         ++n;
-        if(n<30 || now-since<800)return false;
+        if(n<30 || now-since<1000)return false;
         for(auto& x:sum)x/=n;
         scale=std::sqrt(sum[0]*sum[0]+sum[1]*sum[1]+sum[2]*sum[2]);
         for(int i=0;i<3;++i){basis[2][i]=sum[i]/scale;bias[i]=sum[i+3];}
@@ -56,12 +62,12 @@ struct Calibration {
 
 struct Motion {
     static constexpr int direction = 1; // +Z when robot is upright
-    static constexpr int64_t gaze_ms = 1500, happy_ms = 4000,
-        surprise_ms = 3500, dizzy_ms = 5000, invert_ms = 1000,
-        pain_ms = 3500, curious_ms = 3500, fear_ms = 4500;
+    static constexpr int64_t gaze_ms = 1000, happy_ms = 2500,
+        surprise_ms = 2000, dizzy_ms = 3000, invert_ms = 1000,
+        pain_ms = 2000, curious_ms = 2000, fear_ms = 2500;
     // Positive X is mapped to left gaze; adjust only if mounting test reverses it.
     static constexpr int tilt_direction=1;
-    int64_t fall_time=0,lift_time=0,tilt_time=0,tilt_recent_until=0;
+    int64_t fall_time=0,lift_time=0,tilt_time=0,tilt_recent_until=0,roll_guard_until=0;
     Face tilt_candidate=Face::normal;
     bool falling=false, lift_latched=false;
     float px=0, py=0, pz=1, yaw=0;
@@ -88,7 +94,7 @@ struct Motion {
     void reset_candidates() {
         invert_time=upright_time=turn_time=0;
         candidate=Face::normal; yaw=0; beats=strong=0; pulse_at=-10000;
-        fall_time=lift_time=tilt_time=tilt_recent_until=0; tilt_candidate=Face::normal;
+        fall_time=lift_time=tilt_time=tilt_recent_until=roll_guard_until=0; tilt_candidate=Face::normal;
         falling=lift_latched=false;
     }
     Face missing(int64_t now) {
@@ -150,8 +156,20 @@ struct Motion {
         if(upside) {
             candidate=Face::normal; turn_time=0; yaw=0;
             beats=strong=0; pulse_at=-10000;
+            // Do not show a shock while waiting for inversion confirmation.
+            turn_until=reaction_until=0; roll_guard_until=now+300;
             return visible(now);
         }
+
+        // During a roll, gravity sweeps across axes. This is not a collision.
+        // Also ignore the settling edge for 300 ms after a roll.
+        if(c<.45f || (tilt>70.f && (c<.90f || (norm>.75f && norm<1.30f)))) {
+            roll_guard_until=now+300;
+            reaction_until=turn_until=0;beats=strong=0; pulse_at=-10000;
+            turn_time=lift_time=0; candidate=Face::normal; yaw=0;
+            return visible(now);
+        }
+        if(now<roll_guard_until)return visible(now);
 
         // Static lean is measured from the calibrated horizontal X axis.
         const bool leaning=norm>.85f && norm<1.15f && c>.35f &&
@@ -207,6 +225,7 @@ struct Motion {
             }
             beats=strong=0;
         }
+        if(elapsed>60) return visible(now);
         const bool hit=change>.55f || (tilt>180.f && change>.25f);
         const bool pulse=change>.17f || (tilt>85.f && change>.10f);
         // A normal tilt rotates gravity but does not generate a shock.
