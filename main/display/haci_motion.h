@@ -2,72 +2,228 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+
 namespace haci {
-enum class Face { normal,left,right,happy,dizzy,angry,surprised };
+enum class Face { normal,left,right,happy,dizzy,angry,surprised,pain,curious,afraid };
 inline std::atomic<Face> current{Face::normal};
+
+// One upright stationary calibration per power-up. Never learn negative Z.
+struct Calibration {
+    bool ready=false;
+    int n=0;
+    int64_t since=0,last=-1;
+    float sum[6]={}, prev[3]={}, bias[3]={};
+    float basis[3][3]={{1,0,0},{0,1,0},{0,0,1}};
+    float scale=1;
+    void reset() { n=0; since=0; last=-1; for(auto& x:sum)x=0; }
+    bool observe(float a,float b,float c,float u,float v,float w,int64_t now) {
+        if(ready) return false;
+        const float norm=std::sqrt(a*a+b*b+c*c);
+        const float gyro=std::sqrt(u*u+v*v+w*w);
+        if(c<.80f || std::fabs(a)>.25f || std::fabs(b)>.25f ||
+           norm<.78f || norm>1.25f || gyro>12.f) {reset();return false;}
+        if(n && (now-last>100 || std::fabs(a-prev[0])>.035f ||
+                 std::fabs(b-prev[1])>.035f || std::fabs(c-prev[2])>.035f)) reset();
+        if(!n) since=now;
+        prev[0]=a;prev[1]=b;prev[2]=c;last=now;
+        const float values[]={a,b,c,u,v,w};
+        for(int i=0;i<6;++i)sum[i]+=values[i];
+        ++n;
+        if(n<30 || now-since<800)return false;
+        for(auto& x:sum)x/=n;
+        scale=std::sqrt(sum[0]*sum[0]+sum[1]*sum[1]+sum[2]*sum[2]);
+        for(int i=0;i<3;++i){basis[2][i]=sum[i]/scale;bias[i]=sum[i+3];}
+        // Project original +X onto calibrated horizontal plane.
+        const float xz=basis[2][0];
+        const float len=std::sqrt(1.f-xz*xz);
+        for(int i=0;i<3;++i)basis[0][i]=((i==0?1.f:0.f)-xz*basis[2][i])/len;
+        basis[1][0]=basis[2][1]*basis[0][2]-basis[2][2]*basis[0][1];
+        basis[1][1]=basis[2][2]*basis[0][0]-basis[2][0]*basis[0][2];
+        basis[1][2]=basis[2][0]*basis[0][1]-basis[2][1]*basis[0][0];
+        ready=true;return true;
+    }
+    void correct(float& a,float& b,float& c,float& u,float& v,float& w) const {
+        if(!ready)return;
+        const float acc[]={a,b,c}, gyr[]={u-bias[0],v-bias[1],w-bias[2]};
+        float out[6]={};
+        for(int i=0;i<3;++i)for(int j=0;j<3;++j) {
+            out[i]+=basis[i][j]*acc[j]/scale;
+            out[i+3]+=basis[i][j]*gyr[j];
+        }
+        a=out[0];b=out[1];c=out[2];u=out[3];v=out[4];w=out[5];
+    }
+};
+
 struct Motion {
-    // Sensor flat, component side up; +Z rotation = counterclockwise viewed from above.
-    // If the physical assembly is inverted or screen directions are swapped, set -1.
-    static constexpr int direction=1;
-    float z=1, yaw=0, px=0, py=0, pz=1;
-    int frames=0,hold=0,beats=0,strong=0,gap=0,refractory=0,flip=0;
-    int turn_count=0,turn_hold=0;
-    Face reaction=Face::normal,turn=Face::normal,candidate=Face::normal;
-    // Nominal 40 Hz. Acceleration in g; angular velocity in degrees/s.
-    Face step(float a,float b,float c,float u,float v,float w) {
-        if (frames==0) { z=c; px=a; py=b; pz=c; }
-        z+=0.16f*(c-z);
+    static constexpr int direction = 1; // +Z when robot is upright
+    static constexpr int64_t gaze_ms = 1500, happy_ms = 4000,
+        surprise_ms = 3500, dizzy_ms = 5000, invert_ms = 1000,
+        pain_ms = 3500, curious_ms = 3500, fear_ms = 4500;
+    // Positive X is mapped to left gaze; adjust only if mounting test reverses it.
+    static constexpr int tilt_direction=1;
+    int64_t fall_time=0,lift_time=0,tilt_time=0,tilt_recent_until=0;
+    Face tilt_candidate=Face::normal;
+    bool falling=false, lift_latched=false;
+    float px=0, py=0, pz=1, yaw=0;
+    int64_t last=-1, warm_until=0, invert_time=0, upright_time=0;
+    int64_t turn_time=0, turn_until=0, reaction_until=0, pulse_at=-10000;
+    int beats=0, strong=0;
+    bool inverted=false;
+    Face turn=Face::normal, candidate=Face::normal, reaction=Face::normal;
+
+    static bool valid_raw(int16_t a,int16_t b,int16_t c,int16_t u,int16_t v,int16_t w) {
+        const int16_t values[]={a,b,c,u,v,w};
+        int ff=0, zeros=0;
+        for(auto x:values){ if(x==-1) ++ff; if(x==0) ++zeros; }
+        return ff<2 && zeros<6;
+    }
+
+    Face visible(int64_t now) const {
+        if(now<reaction_until && reaction==Face::afraid) return reaction;
+        if(inverted) return Face::angry;
+        if(now<reaction_until) return reaction;
+        if(now<turn_until) return turn;
+        return Face::normal;
+    }
+    void reset_candidates() {
+        invert_time=upright_time=turn_time=0;
+        candidate=Face::normal; yaw=0; beats=strong=0; pulse_at=-10000;
+        fall_time=lift_time=tilt_time=tilt_recent_until=0; tilt_candidate=Face::normal;
+        falling=lift_latched=false;
+    }
+    Face missing(int64_t now) {
+        if(last>=0 && now-last>250) reset_candidates();
+        if(last>=0 && now-last>700) inverted=false;
+        return visible(now);
+    }
+    Face step(float a,float b,float c,float u,float v,float w,int64_t now) {
+        if(!std::isfinite(a)||!std::isfinite(b)||!std::isfinite(c)||
+           !std::isfinite(u)||!std::isfinite(v)||!std::isfinite(w)) return missing(now);
+        if(last<0 || now-last>250) {
+            missing(now);
+            reset_candidates();
+            px=a; py=b; pz=c; last=now; warm_until=now+250;
+            return visible(now);
+        }
+        const int64_t elapsed=now-last;
+        const int64_t dt=elapsed>50?50:(elapsed>0?elapsed:0);
+        last=now;
         const float change=std::sqrt((a-px)*(a-px)+(b-py)*(b-py)+(c-pz)*(c-pz));
         px=a; py=b; pz=c;
-        const float tilt_speed=std::sqrt(u*u+v*v);
-        if(frames<10){ ++frames; return Face::normal; }
+        const float tilt=std::sqrt(u*u+v*v);
+        const float norm=std::sqrt(a*a+b*b+c*c);
+        if(now<warm_until) return visible(now);
 
-        if(hold>0) --hold;
-        if(refractory>0) --refractory;
-        if(gap>0 && --gap==0) beats=strong=0;
-        if(c<-.65f) { if(flip<8) ++flip; } else flip=0;
-        if(flip>=8 || (z<-.55f && c<-.45f)){
-            beats=strong=hold=0; turn_count=turn_hold=0;
-            turn=candidate=Face::normal; yaw=0; return Face::angry;
+        // Low-G needs consecutive valid readings, not a single I2C glitch.
+        // Interruptions break the free-fall/lift confirmation.
+        if(elapsed>60){fall_time=lift_time=0;}
+        if(norm<.32f) {
+            fall_time+=dt;
+            if(fall_time>=75 && !falling) {
+                reaction=Face::afraid;reaction_until=now+fear_ms;
+                falling=true;beats=strong=0;turn_until=0;
+            }
+            return visible(now);
+        }
+        fall_time=0;
+        if(falling) {
+            falling=false;reaction_until=now+fear_ms;
+            return visible(now);
+        }
+        if(now<reaction_until && reaction==Face::afraid) return visible(now);
+
+        // Require a quiet, sustained upside-down gravity vector, not a shock.
+        const bool upside=c<-.75f && norm>.72f && norm<1.35f && tilt<55.f;
+        if(upside) invert_time+=dt; else invert_time=0;
+        if(invert_time>=invert_ms && !inverted) {
+            inverted=true; reaction_until=turn_until=0; beats=strong=0;
+            candidate=Face::normal; turn_time=0; yaw=0;
+        }
+        if(inverted) {
+            if(c>-.25f && norm>.72f && norm<1.35f) upright_time+=dt;
+            else upright_time=0;
+            if(upright_time>=250) {
+                inverted=false; reset_candidates(); warm_until=now+200;
+            }
+            return visible(now);
+        }
+        if(upside) {
+            candidate=Face::normal; turn_time=0; yaw=0;
+            beats=strong=0; pulse_at=-10000;
+            return visible(now);
         }
 
-        // The direction face is based on yaw rate, NOT lateral acceleration
-        // or static tilt. Pure yaw does not count as a shake.
-        yaw+=0.45f*(w*direction-yaw);
+        // Static lean is measured from the calibrated horizontal X axis.
+        const bool leaning=norm>.85f && norm<1.15f && c>.35f &&
+            std::fabs(a)>.35f && std::fabs(a)>std::fabs(b)*1.25f && tilt<65.f;
+        if(leaning || (tilt>35.f && norm>.85f && norm<1.15f)) tilt_recent_until=now+250;
+        if(leaning) {
+            const Face wanted=a*tilt_direction>0?Face::left:Face::right;
+            if(tilt_candidate!=wanted){tilt_candidate=wanted;tilt_time=0;}
+            else tilt_time+=dt;
+            if(tilt_time>=200) {
+                turn=wanted;turn_until=now+gaze_ms;
+                beats=strong=0;pulse_at=-10000;
+            }
+        } else {tilt_candidate=Face::normal;tilt_time=0;}
+
+        // A gentle upward acceleration while upright; not absolute height.
+        const bool lifting=c>1.12f && c<1.48f && std::fabs(a)<.20f &&
+            std::fabs(b)<.20f && tilt<35.f && std::fabs(w)<35.f;
+        if(lifting) {
+            lift_time+=dt;
+            if(lift_time>=100 && !lift_latched) {
+                if(now>=reaction_until || reaction==Face::pain || reaction==Face::curious) {
+                    reaction=Face::curious;reaction_until=now+curious_ms;
+                }
+                beats=strong=0;pulse_at=-10000;lift_latched=true;
+            }
+            return visible(now);
+        }
+        if(lift_latched) {
+            if(norm>.9f && norm<1.1f && change<.07f) lift_latched=false;
+            else return visible(now);
+        }
+        lift_time=0;
+
+        // Pure yaw moves the gaze; it is not counted as a shake.
+        yaw+=float(dt)/(float(dt)+50.f)*(w*direction-yaw);
         Face desired=Face::normal;
-        if(z>.45f && c>.35f) {
-            if(yaw>30.f) desired=Face::left;
-            else if(yaw<-30.f) desired=Face::right;
+        if(c>.35f && tilt<100.f) {
+            if(yaw>35.f) desired=Face::left;
+            else if(yaw< -35.f) desired=Face::right;
         }
         if(desired!=Face::normal) {
-            if(candidate!=desired) { candidate=desired; turn_count=1; }
-            else if(turn_count<3) ++turn_count;
-            if(turn_count>=3) { turn=desired; turn_hold=10; }
-        } else {
-            candidate=Face::normal; turn_count=0;
-            if(turn_hold>0 && --turn_hold==0) turn=Face::normal;
-        }
-        if(z<=.45f || c<=.35f) {
-            turn=Face::normal; candidate=Face::normal; turn_count=turn_hold=0;
-        }
+            if(candidate!=desired){candidate=desired;turn_time=0;}
+            else turn_time+=dt;
+            if(turn_time>=75){turn=desired;turn_until=now+gaze_ms;}
+        } else {candidate=Face::normal;turn_time=0;}
 
-        // Original shake reactions still use linear acceleration changes and
-        // rotation around X/Y. A turn alone is not a shake.
-        const bool hit=change>.48f || tilt_speed>185;
-        if(change>.105f || tilt_speed>48) {
-            if(!refractory) {
-                refractory=5; gap=19; ++beats;
-                if(hit) ++strong;
-                if(strong>=3) { reaction=Face::dizzy; hold=68; strong=beats=0; }
-                else if(!hold || reaction!=Face::dizzy) {
-                    if(hit) {reaction=Face::surprised;hold=24;}
-                    else if(beats>=3 && strong==0) {reaction=Face::happy;hold=38;beats=0;}
+        // Delay a single mild knock to distinguish it from a shake train.
+        if(now-pulse_at>550 && beats>0) {
+            if(beats==1 && strong==0 && !leaning && change<.08f &&
+               (now>=reaction_until || reaction==Face::pain)) {
+                reaction=Face::pain;reaction_until=now+pain_ms;
+            }
+            beats=strong=0;
+        }
+        const bool hit=change>.55f || (tilt>180.f && change>.25f);
+        const bool pulse=change>.17f || (tilt>85.f && change>.10f);
+        // A normal tilt rotates gravity but does not generate a shock.
+        if(!hit && now<tilt_recent_until)return visible(now);
+        if(c>-.55f && pulse && now-pulse_at>=140) {
+            pulse_at=now; ++beats; if(hit) ++strong;
+            if(strong>=3) {
+                reaction=Face::dizzy; reaction_until=now+dizzy_ms; beats=strong=0;
+            } else if(now>=reaction_until || reaction!=Face::dizzy) {
+                if(hit) {reaction=Face::surprised; reaction_until=now+surprise_ms;}
+                else if(beats>=3 && strong==0 &&
+                        (now>=reaction_until || reaction==Face::happy || reaction==Face::pain || reaction==Face::curious)) {
+                    reaction=Face::happy; reaction_until=now+happy_ms; beats=0;
                 }
             }
         }
-        if(hold) return reaction;
-        return turn;
+        return visible(now);
     }
 };
 }
-
