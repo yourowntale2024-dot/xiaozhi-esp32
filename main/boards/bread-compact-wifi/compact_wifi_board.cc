@@ -28,62 +28,97 @@ static_assert(HACI_IMU_SDA != DISPLAY_SDA_PIN && HACI_IMU_SDA != DISPLAY_SCL_PIN
               HACI_IMU_SCL != DISPLAY_SDA_PIN && HACI_IMU_SCL != DISPLAY_SCL_PIN,
               "IMU and OLED must use different GPIOs");
 
+const char* HaciFaceName(haci::Face face) {
+    switch(face) {
+        case haci::Face::left: return "left";
+        case haci::Face::right: return "right";
+        case haci::Face::happy: return "happy";
+        case haci::Face::dizzy: return "dizzy";
+        case haci::Face::angry: return "angry";
+        case haci::Face::surprised: return "surprised";
+        case haci::Face::pain: return "pain";
+        case haci::Face::curious: return "curious";
+        case haci::Face::afraid: return "afraid";
+        default: return "normal";
+    }
+}
 void HaciImuTask(void* arg) {
     auto dev = static_cast<i2c_master_dev_handle_t>(arg);
     haci::Motion motion;
+    haci::Calibration calibration;
     int failures = 0;
     bool first_sample = true;
     int interval = 0;
-    unsigned good = 0, errors = 0;
+    unsigned good = 0, errors = 0, invalid = 0;
     int64_t last_report = esp_timer_get_time();
+    auto publish = [](haci::Face next) {
+        if(haci::current.exchange(next) != next) {
+            ESP_LOGI("HaciIMU", "Face=%s", HaciFaceName(next));
+        }
+    };
     while (true) {
         interval += configTICK_RATE_HZ;
         vTaskDelay(interval / 40 > 0 ? interval / 40 : 1);
         interval %= 40;
-
         uint8_t addr = 0x3b, buf[14] = {};
         auto err = i2c_master_transmit_receive(dev, &addr, 1, buf, sizeof(buf), 120);
-        if (err != ESP_OK) {
+        const int64_t now = esp_timer_get_time();
+        auto sample = [&](int n) { return int16_t((uint16_t(buf[n]) << 8) | buf[n + 1]); };
+        const bool valid = err == ESP_OK && haci::Motion::valid_raw(
+            sample(0), sample(2), sample(4), sample(8), sample(10), sample(12));
+        const bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
+        if (!idle) {
+            // Do not carry a motion reaction from the conversation into idle.
+            motion = haci::Motion{};
+            publish(haci::Face::normal);
+        }
+        if (!valid) {
             ++errors;
+            if(!calibration.ready) calibration.reset();
+            if(err == ESP_OK) ++invalid;
             if (failures < 1000) ++failures;
             if (failures == 1 || failures % 10 == 0) {
-                ESP_LOGW("HaciIMU", "Sample error %s, retry #%d", esp_err_to_name(err), failures);
+                ESP_LOGW("HaciIMU", "Sample error %s, retry #%d",
+                         err == ESP_OK ? "invalid sample" : esp_err_to_name(err), failures);
             }
-            haci::current.store(haci::Face::normal);
-            motion = haci::Motion{};
-            // Keep the I2C device registered; a transient error must not kill motion.
-            vTaskDelay(pdMS_TO_TICKS(failures >= 3 ? 500 : 100));
-            continue;
+            if(idle) publish(motion.missing(now/1000));
+        } else {
+            if (failures > 0) {
+                ESP_LOGI("HaciIMU", "Read recovered after %d errors", failures);
+                failures = 0;
+            }
+            ++good;
+            if (first_sample) {
+                ESP_LOGI("HaciIMU", "First sample OK: AX=%d AY=%d AZ=%d GX=%d GY=%d GZ=%d",
+                         int(sample(0)), int(sample(2)), int(sample(4)),
+                         int(sample(8)), int(sample(10)), int(sample(12)));
+                first_sample = false;
+            }
+            float a=sample(0)/8192.f, b=sample(2)/8192.f, c=sample(4)/8192.f;
+            float u=sample(8)/65.5f, v=sample(10)/65.5f, w=sample(12)/65.5f;
+            if(calibration.observe(a,b,c,u,v,w,now/1000)) {
+                motion=haci::Motion{};
+                ESP_LOGI("HaciIMU", "Calibration OK: upright gravity=%.3f gyro bias=(%.2f,%.2f,%.2f)",
+                         double(calibration.scale), double(calibration.bias[0]),
+                         double(calibration.bias[1]), double(calibration.bias[2]));
+            }
+            calibration.correct(a,b,c,u,v,w);
+            if(idle) publish(motion.step(a,b,c,u,v,w,now/1000));
         }
-
-        if (failures > 0) {
-            ESP_LOGI("HaciIMU", "Read recovered after %d errors", failures);
-            failures = 0;
-        }
-        ++good;
-        auto sample = [&](int n) { return int16_t((uint16_t(buf[n]) << 8) | buf[n + 1]); };
-        if (first_sample) {
-            ESP_LOGI("HaciIMU", "First sample OK: AX=%d AY=%d AZ=%d GX=%d GY=%d GZ=%d",
-                     int(sample(0)), int(sample(2)), int(sample(4)),
-                     int(sample(8)), int(sample(10)), int(sample(12)));
-            first_sample = false;
-        }
-        haci::current.store(motion.step(sample(0)/8192.f, sample(2)/8192.f, sample(4)/8192.f,
-                                       sample(8)/65.5f, sample(10)/65.5f, sample(12)/65.5f));
-        const int64_t now = esp_timer_get_time();
         if (now - last_report >= 5000000) {
-            ESP_LOGI("HaciIMU", "5s samples: ok=%u errors=%u AX=%d AY=%d AZ=%d GZ=%d",
-                     good, errors, int(sample(0)), int(sample(2)),
+            ESP_LOGI("HaciIMU", "5s samples: ok=%u errors=%u invalid=%u AX=%d AY=%d AZ=%d GZ=%d",
+                     good, errors, invalid, int(sample(0)), int(sample(2)),
                      int(sample(4)), int(sample(12)));
             last_report = now;
-            good = errors = 0;
+            good = errors = invalid = 0;
         }
+        if(!valid) vTaskDelay(pdMS_TO_TICKS(failures >= 10 ? 500 : failures >= 3 ? 150 : 25));
     }
 }
 void StartHaciImu(i2c_master_bus_handle_t bus) {
     // Dedicated IMU bus; wait for the sensor supply to settle.
     vTaskDelay(pdMS_TO_TICKS(200));
-    ESP_LOGI("HaciIMU", "V7 dedicated I2C1: SDA=%d SCL=%d, 100kHz",
+    ESP_LOGI("HaciIMU", "V9 dedicated I2C1: SDA=%d SCL=%d, 100kHz",
              int(HACI_IMU_SDA), int(HACI_IMU_SCL));
     bool sensor_ack = false;
     for (int addr = 0x68; addr <= 0x69; ++addr) {
