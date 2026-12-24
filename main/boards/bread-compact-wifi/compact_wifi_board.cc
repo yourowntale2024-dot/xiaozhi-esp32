@@ -51,6 +51,9 @@ void HaciImuTask(void* arg) {
     int interval = 0;
     unsigned good = 0, errors = 0, invalid = 0;
     int64_t last_report = esp_timer_get_time();
+    int64_t last_warning = -2000000;
+    float corrected_z = 0;
+    int raw_z = 0;
     auto publish = [](haci::Face next) {
         if(haci::current.exchange(next) != next) {
             ESP_LOGI("HaciIMU", "Face=%s", HaciFaceName(next));
@@ -74,17 +77,17 @@ void HaciImuTask(void* arg) {
         }
         if (!valid) {
             ++errors;
-            if(!calibration.ready) calibration.reset();
             if(err == ESP_OK) ++invalid;
             if (failures < 1000) ++failures;
-            if (failures == 1 || failures % 10 == 0) {
+            if (now-last_warning >= 1000000) {
+                last_warning=now;
                 ESP_LOGW("HaciIMU", "Sample error %s, retry #%d",
                          err == ESP_OK ? "invalid sample" : esp_err_to_name(err), failures);
             }
             if(idle) publish(motion.missing(now/1000));
         } else {
             if (failures > 0) {
-                ESP_LOGI("HaciIMU", "Read recovered after %d errors", failures);
+                if(failures>=3) ESP_LOGI("HaciIMU", "Read recovered after %d errors", failures);
                 failures = 0;
             }
             ++good;
@@ -96,6 +99,7 @@ void HaciImuTask(void* arg) {
             }
             float a=sample(0)/8192.f, b=sample(2)/8192.f, c=sample(4)/8192.f;
             float u=sample(8)/65.5f, v=sample(10)/65.5f, w=sample(12)/65.5f;
+            haci::orient_mounted(b,c,v,w);
             if(calibration.observe(a,b,c,u,v,w,now/1000)) {
                 motion=haci::Motion{};
                 ESP_LOGI("HaciIMU", "Calibration OK: upright gravity=%.3f gyro bias=(%.2f,%.2f,%.2f)",
@@ -103,12 +107,12 @@ void HaciImuTask(void* arg) {
                          double(calibration.bias[1]), double(calibration.bias[2]));
             }
             calibration.correct(a,b,c,u,v,w);
+            corrected_z=c; raw_z=int(sample(4));
             if(idle) publish(motion.step(a,b,c,u,v,w,now/1000));
         }
         if (now - last_report >= 5000000) {
-            ESP_LOGI("HaciIMU", "5s samples: ok=%u errors=%u invalid=%u AX=%d AY=%d AZ=%d GZ=%d",
-                     good, errors, invalid, int(sample(0)), int(sample(2)),
-                     int(sample(4)), int(sample(12)));
+            ESP_LOGI("HaciIMU", "5s samples: ok=%u errors=%u invalid=%u rawAZ=%d uprightZ=%.3f calibrated=%d",
+                     good, errors, invalid, raw_z, double(corrected_z), int(calibration.ready));
             last_report = now;
             good = errors = invalid = 0;
         }
@@ -118,7 +122,7 @@ void HaciImuTask(void* arg) {
 void StartHaciImu(i2c_master_bus_handle_t bus) {
     // Dedicated IMU bus; wait for the sensor supply to settle.
     vTaskDelay(pdMS_TO_TICKS(200));
-    ESP_LOGI("HaciIMU", "V9 dedicated I2C1: SDA=%d SCL=%d, 100kHz",
+    ESP_LOGI("HaciIMU", "V10 dedicated I2C1: SDA=%d SCL=%d, 50kHz, upright raw Z negative",
              int(HACI_IMU_SDA), int(HACI_IMU_SCL));
     bool sensor_ack = false;
     for (int addr = 0x68; addr <= 0x69; ++addr) {
@@ -129,7 +133,7 @@ void StartHaciImu(i2c_master_bus_handle_t bus) {
         i2c_device_config_t cfg{};
         cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
         cfg.device_address = addr;
-        cfg.scl_speed_hz = 100000;
+        cfg.scl_speed_hz = 50000;
         i2c_master_dev_handle_t dev = nullptr;
         result = i2c_master_bus_add_device(bus, &cfg, &dev);
         ESP_LOGI("HaciIMU", "Add device 0x%02X: %s", unsigned(addr), esp_err_to_name(result));
