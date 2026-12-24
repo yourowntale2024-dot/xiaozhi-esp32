@@ -22,45 +22,69 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 namespace {
+constexpr gpio_num_t HACI_IMU_SDA = GPIO_NUM_8;
+constexpr gpio_num_t HACI_IMU_SCL = GPIO_NUM_9;
+static_assert(HACI_IMU_SDA != DISPLAY_SDA_PIN && HACI_IMU_SDA != DISPLAY_SCL_PIN &&
+              HACI_IMU_SCL != DISPLAY_SDA_PIN && HACI_IMU_SCL != DISPLAY_SCL_PIN,
+              "IMU and OLED must use different GPIOs");
+
 void HaciImuTask(void* arg) {
-    auto dev=static_cast<i2c_master_dev_handle_t>(arg);
+    auto dev = static_cast<i2c_master_dev_handle_t>(arg);
     haci::Motion motion;
-    int failures=0;
-    bool first_sample=true;
-    int interval=0;
-    while(true) {
-        interval+=configTICK_RATE_HZ;
-        vTaskDelay(interval/40 > 0 ? interval/40 : 1);
-        interval%=40;
-        uint8_t addr=0x3b, buf[14]={};
-        auto err = i2c_master_transmit_receive(dev,&addr,1,buf,sizeof(buf),20);
-        if(err!=ESP_OK) {
-            ESP_LOGW("HaciIMU", "Sample read error: %s", esp_err_to_name(err));
+    int failures = 0;
+    bool first_sample = true;
+    int interval = 0;
+    unsigned good = 0, errors = 0;
+    int64_t last_report = esp_timer_get_time();
+    while (true) {
+        interval += configTICK_RATE_HZ;
+        vTaskDelay(interval / 40 > 0 ? interval / 40 : 1);
+        interval %= 40;
+
+        uint8_t addr = 0x3b, buf[14] = {};
+        auto err = i2c_master_transmit_receive(dev, &addr, 1, buf, sizeof(buf), 120);
+        if (err != ESP_OK) {
+            ++errors;
+            if (failures < 1000) ++failures;
+            if (failures == 1 || failures % 10 == 0) {
+                ESP_LOGW("HaciIMU", "Sample error %s, retry #%d", esp_err_to_name(err), failures);
+            }
             haci::current.store(haci::Face::normal);
-            if(++failures>=3) break;
+            motion = haci::Motion{};
+            // Keep the I2C device registered; a transient error must not kill motion.
+            vTaskDelay(pdMS_TO_TICKS(failures >= 3 ? 500 : 100));
             continue;
         }
-        failures=0;
-        auto s=[&](int n){ return int16_t((uint16_t(buf[n])<<8)|buf[n+1]); };
+
+        if (failures > 0) {
+            ESP_LOGI("HaciIMU", "Read recovered after %d errors", failures);
+            failures = 0;
+        }
+        ++good;
+        auto sample = [&](int n) { return int16_t((uint16_t(buf[n]) << 8) | buf[n + 1]); };
         if (first_sample) {
             ESP_LOGI("HaciIMU", "First sample OK: AX=%d AY=%d AZ=%d GX=%d GY=%d GZ=%d",
-                     int(s(0)), int(s(2)), int(s(4)), int(s(8)), int(s(10)), int(s(12)));
-            first_sample=false;
+                     int(sample(0)), int(sample(2)), int(sample(4)),
+                     int(sample(8)), int(sample(10)), int(sample(12)));
+            first_sample = false;
         }
-        haci::current.store(motion.step(s(0)/8192.f,s(2)/8192.f,s(4)/8192.f,
-                                       s(8)/65.5f,s(10)/65.5f,s(12)/65.5f));
+        haci::current.store(motion.step(sample(0)/8192.f, sample(2)/8192.f, sample(4)/8192.f,
+                                       sample(8)/65.5f, sample(10)/65.5f, sample(12)/65.5f));
+        const int64_t now = esp_timer_get_time();
+        if (now - last_report >= 5000000) {
+            ESP_LOGI("HaciIMU", "5s samples: ok=%u errors=%u AX=%d AY=%d AZ=%d GZ=%d",
+                     good, errors, int(sample(0)), int(sample(2)),
+                     int(sample(4)), int(sample(12)));
+            last_report = now;
+            good = errors = 0;
+        }
     }
-    ESP_LOGW("HaciIMU","Read failed, motion disabled until restart");
-    i2c_master_bus_rm_device(dev);
-    vTaskDelete(nullptr);
 }
 void StartHaciImu(i2c_master_bus_handle_t bus) {
-    // Keep the existing OLED bus; wait for the sensor supply to settle.
+    // Dedicated IMU bus; wait for the sensor supply to settle.
     vTaskDelay(pdMS_TO_TICKS(200));
-    ESP_LOGI("HaciIMU", "Diagnostic V5: SDA=%d SCL=%d",
-             int(DISPLAY_SDA_PIN), int(DISPLAY_SCL_PIN));
-    auto oled_result = i2c_master_probe(bus, 0x3c, 30);
-    ESP_LOGI("HaciIMU", "OLED probe 0x3C: %s", esp_err_to_name(oled_result));
+    ESP_LOGI("HaciIMU", "V7 dedicated I2C1: SDA=%d SCL=%d, 100kHz",
+             int(HACI_IMU_SDA), int(HACI_IMU_SCL));
     bool sensor_ack = false;
     for (int addr = 0x68; addr <= 0x69; ++addr) {
         auto result = i2c_master_probe(bus, addr, 30);
@@ -115,12 +139,29 @@ void StartHaciImu(i2c_master_bus_handle_t bus) {
     }
     ESP_LOGW("HaciIMU", "No usable MPU6050/6500, original face active");
 }
+void InitializeHaciI2c(i2c_master_bus_handle_t& bus) {
+    i2c_master_bus_config_t cfg{};
+    cfg.i2c_port = (i2c_port_t)1;
+    cfg.sda_io_num = HACI_IMU_SDA;
+    cfg.scl_io_num = HACI_IMU_SCL;
+    cfg.clk_source = I2C_CLK_SRC_DEFAULT;
+    cfg.glitch_ignore_cnt = 7;
+    cfg.flags.enable_internal_pullup = 1;
+    auto err = i2c_new_master_bus(&cfg, &bus);
+    if (err != ESP_OK) {
+        ESP_LOGW("HaciIMU", "Dedicated I2C1 init failed: %s; OLED unchanged", esp_err_to_name(err));
+        return;
+    }
+    StartHaciImu(bus);
+}
+
 }
 
 #define TAG "CompactWifiBoard"
 class CompactWifiBoard : public WifiBoard {
 private:
     i2c_master_bus_handle_t display_i2c_bus_;
+    i2c_master_bus_handle_t motion_i2c_bus_ = nullptr;
     esp_lcd_panel_io_handle_t panel_io_ = nullptr;
     esp_lcd_panel_handle_t panel_ = nullptr;
     Display* display_ = nullptr;
@@ -260,7 +301,7 @@ public:
         volume_up_button_(VOLUME_UP_BUTTON_GPIO), volume_down_button_(VOLUME_DOWN_BUTTON_GPIO) {
         InitializeDisplayI2c(); InitializeSsd1306Display(); InitializeButtons(); InitializeTools();
         // OLED and original board functions have priority; IMU is optional.
-        if (oled_) StartHaciImu(display_i2c_bus_);
+        InitializeHaciI2c(motion_i2c_bus_);
     }
     virtual Led* GetLed() override { static SingleLed led(BUILTIN_LED_GPIO); return &led; }
     virtual AudioCodec* GetAudioCodec() override {
