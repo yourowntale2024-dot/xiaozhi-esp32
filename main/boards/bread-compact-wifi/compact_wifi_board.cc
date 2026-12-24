@@ -17,6 +17,63 @@
 #ifdef SH1106
 #include <esp_lcd_panel_sh1106.h>
 #endif
+#include "display/haci_motion.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+namespace {
+void HaciImuTask(void* arg) {
+    auto dev=static_cast<i2c_master_dev_handle_t>(arg);
+    haci::Motion motion;
+    int failures=0;
+    int interval=0;
+    while(true) {
+        interval+=configTICK_RATE_HZ;
+        vTaskDelay(interval/40 > 0 ? interval/40 : 1);
+        interval%=40;
+        uint8_t addr=0x3b, buf[14]={};
+        if(i2c_master_transmit_receive(dev,&addr,1,buf,sizeof(buf),20)!=ESP_OK) {
+            haci::current.store(haci::Face::normal);
+            if(++failures>=3) break;
+            continue;
+        }
+        failures=0;
+        auto s=[&](int n){ return int16_t((uint16_t(buf[n])<<8)|buf[n+1]); };
+        haci::current.store(motion.step(s(0)/8192.f,s(2)/8192.f,s(4)/8192.f,
+                                       s(8)/65.5f,s(10)/65.5f,s(12)/65.5f));
+    }
+    ESP_LOGW("HaciIMU","Read failed, motion disabled until restart");
+    i2c_master_bus_rm_device(dev);
+    vTaskDelete(nullptr);
+}
+void StartHaciImu(i2c_master_bus_handle_t bus) {
+    for(int addr=0x68;addr<=0x69;addr++) {
+        if(i2c_master_probe(bus,addr,30)!=ESP_OK) continue;
+        i2c_device_config_t cfg{};
+        cfg.dev_addr_length=I2C_ADDR_BIT_LEN_7;
+        cfg.device_address=addr;
+        cfg.scl_speed_hz=100000;
+        i2c_master_dev_handle_t dev=nullptr;
+        if(i2c_master_bus_add_device(bus,&cfg,&dev)!=ESP_OK) continue;
+        uint8_t reg=0x75,id=0;
+        auto writeReg=[&](uint8_t r,uint8_t v) {
+            uint8_t tx[]={r,v};
+            return i2c_master_transmit(dev,tx,2,30)==ESP_OK;
+        };
+        if(i2c_master_transmit_receive(dev,&reg,1,&id,1,30)==ESP_OK &&
+           id==0x68 && writeReg(0x6b,1)) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            if(writeReg(0x1a,4) && writeReg(0x19,9) && writeReg(0x1b,8) &&
+               writeReg(0x1c,8) && xTaskCreate(HaciImuTask,"haci_imu",4096,dev,3,nullptr)==pdPASS) {
+                ESP_LOGI("HaciIMU","MPU6050 OK 0x%02x",addr);
+                return;
+            }
+        }
+        i2c_master_bus_rm_device(dev);
+    }
+    ESP_LOGW("HaciIMU","No usable MPU6050, original face active");
+}
+}
+
 #define TAG "CompactWifiBoard"
 class CompactWifiBoard : public WifiBoard {
 private:
@@ -159,6 +216,8 @@ public:
     CompactWifiBoard() : boot_button_(BOOT_BUTTON_GPIO), touch_button_(TOUCH_BUTTON_GPIO, true),
         volume_up_button_(VOLUME_UP_BUTTON_GPIO), volume_down_button_(VOLUME_DOWN_BUTTON_GPIO) {
         InitializeDisplayI2c(); InitializeSsd1306Display(); InitializeButtons(); InitializeTools();
+        // OLED and original board functions have priority; IMU is optional.
+        if (oled_) StartHaciImu(display_i2c_bus_);
     }
     virtual Led* GetLed() override { static SingleLed led(BUILTIN_LED_GPIO); return &led; }
     virtual AudioCodec* GetAudioCodec() override {
