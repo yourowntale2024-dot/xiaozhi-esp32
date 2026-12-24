@@ -1,4 +1,5 @@
 #include "oled_display.h"
+#include "haci_motion.h"
 #include "application.h"
 #include <cstring>
 #include <esp_wifi.h>
@@ -513,7 +514,16 @@ void OledDisplay::UpdateFace() {
     const bool boot = now - face_start_ < 960;
     if (local_reaction_ && now - reaction_since_ >= (local_reaction_ == 1 ? 3000u : 5000u)) local_reaction_ = 0;
     const bool intense = local_reaction_ == 2;
-    const std::string e = local_reaction_ == 3 ? "loving" : local_reaction_ ? "laughing" : face_emotion_;
+    // Motion reactions are local and never interrupt a conversation or gesture.
+    using MF = haci::Face;
+    const MF motion = idle && !boot && !local_reaction_ && !flag_active_
+        ? haci::current.load() : MF::normal;
+    if (motion != MF::normal) idle_since_ = now;
+    std::string e = local_reaction_ == 3 ? "loving" : local_reaction_ ? "laughing" : face_emotion_;
+    if (motion == MF::happy) e = "happy";
+    if (motion == MF::angry) e = "angry";
+    if (motion == MF::surprised) e = "surprised";
+    if (motion == MF::left || motion == MF::right || motion == MF::dizzy) e = "neutral";
     const bool sleepy = idle && now - idle_since_ >= 60000;
     const bool closing = idle && !sleepy && now - idle_since_ >= 59000;
     if (sleepy && !sleep_sound_played_) {
@@ -580,11 +590,30 @@ void OledDisplay::UpdateFace() {
     static float smooth_w = 33.0f;
     smooth_w += ((surprise ? 25.0f : 33.0f)-smooth_w)*0.22f;
     int w = int(std::lround(smooth_w));
+    // Move both eyes toward the measured yaw direction.
+    if (motion == MF::left) dx = -12;
+    if (motion == MF::right) dx = 12;
     int x1 = 36 - w/2 + dx, x2 = 92 - w/2 + dx;
     int y = 17 - h/2;
     shape(eye_left_, x1, y, w, h, std::min(8,h/2));
     int rh = (!blink && !sleepy && (think || confused)) ? 16 : h;
     shape(eye_right_, x2, 17-rh/2, w, rh, std::min(8,rh/2));
+    if (motion == MF::dizzy) {
+        lv_obj_add_flag(eye_left_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(eye_right_, LV_OBJ_FLAG_HIDDEN);
+        // Reuse existing, hidden flag raster objects; never allocate per frame.
+        for (int side = 0; side < 2; ++side) {
+            for (int i = 0; i < 32; ++i) {
+                float r = 1.f + 0.44f * i;
+                float a = 0.29f * i + float(now % 1200) * 0.010472f;
+                int x = (side ? 92 : 36) + int(r * std::cos(a));
+                int sy = 17 + int(r * std::sin(a));
+                shape(flag_runs_[side * 32 + i], x-2, sy-2, 5, 5, 2);
+            }
+        }
+        shape(mouth_, 56, 37, 16, 7, 3);
+        return;
+    }
     if (!blink && !sleepy && !closing && !waking_ && !boot && angry) {
         // Stepped inward slopes and separate furrowed eyebrows.
         shape(eye_left_, x1, 5, 33, 26, 5);
