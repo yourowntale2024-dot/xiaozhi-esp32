@@ -7,35 +7,41 @@ namespace haci {
 enum class Face { normal,left,right,happy,dizzy,angry,surprised,pain,curious,afraid };
 inline std::atomic<Face> current{Face::normal};
 
-// Actual mounting: robot upright raw Z is negative (Dec 24 serial log).
-// Proper 180-degree rotation about X, preserving a right-handed coordinate frame.
-inline void orient_mounted(float& b,float& c,float& v,float& w) {
-    b=-b;c=-c;v=-v;w=-w;
-}
-
-// One upright stationary calibration per power-up, AFTER mounting correction.
+// Boot reference is the user's upright, flat, stationary placement.
+// Learn either raw Z sign, once per power-up, and lock the reference thereafter.
 struct Calibration {
     bool ready=false;
-    int n=0;
+    int n=0, rejected=0, noisy=0;
     int64_t since=0,last=-1;
-    float sum[6]={}, prev[3]={}, bias[3]={};
+    float sum[6]={}, bias[3]={};
     float basis[3][3]={{1,0,0},{0,1,0},{0,0,1}};
     float scale=1;
-    void reset() { n=0; since=0; last=-1; for(auto& x:sum)x=0; }
+    void reset() { n=rejected=noisy=0; since=0; last=-1; for(auto& x:sum)x=0; }
+    void reject() {
+        // Ignore an isolated corrupt or noisy sample; sustained motion restarts.
+        ++noisy;
+        if(++rejected>=3 || (n>=10 && noisy*3>n)) reset();
+    }
     bool observe(float a,float b,float c,float u,float v,float w,int64_t now) {
         if(ready) return false;
         const float norm=std::sqrt(a*a+b*b+c*c);
         const float gyro=std::sqrt(u*u+v*v+w*w);
-        if(c<.80f || std::fabs(a)>.25f || std::fabs(b)>.25f ||
-           norm<.78f || norm>1.25f || gyro>12.f) {reset();return false;}
-        if(n && (now-last>160 || std::fabs(a-prev[0])>.06f ||
-                 std::fabs(b-prev[1])>.06f || std::fabs(c-prev[2])>.06f)) reset();
+        if(n && now-last>200) reset();
+        if(std::fabs(c)<.75f || std::fabs(a)>.30f || std::fabs(b)>.30f ||
+           norm<.75f || norm>1.30f || gyro>18.f) {reject();return false;}
+        // Never mix the two sides of the board into one calibration.
+        if(n && c*sum[2]<0) reset();
+        if(n && (std::fabs(a-sum[0]/n)>.10f ||
+                 std::fabs(b-sum[1]/n)>.10f ||
+                 std::fabs(c-sum[2]/n)>.10f)) {
+            reject();return false;
+        }
         if(!n) since=now;
-        prev[0]=a;prev[1]=b;prev[2]=c;last=now;
+        last=now; rejected=0;
         const float values[]={a,b,c,u,v,w};
         for(int i=0;i<6;++i)sum[i]+=values[i];
         ++n;
-        if(n<30 || now-since<1000)return false;
+        if(n<30 || now-since<1200)return false;
         for(auto& x:sum)x/=n;
         scale=std::sqrt(sum[0]*sum[0]+sum[1]*sum[1]+sum[2]*sum[2]);
         for(int i=0;i<3;++i){basis[2][i]=sum[i]/scale;bias[i]=sum[i+3];}
@@ -146,7 +152,7 @@ struct Motion {
             candidate=Face::normal; turn_time=0; yaw=0;
         }
         if(inverted) {
-            if(c>-.25f && norm>.72f && norm<1.35f) upright_time+=dt;
+            if(c>.45f && norm>.72f && norm<1.35f && tilt<80.f) upright_time+=dt;
             else upright_time=0;
             if(upright_time>=250) {
                 inverted=false; reset_candidates(); warm_until=now+200;
