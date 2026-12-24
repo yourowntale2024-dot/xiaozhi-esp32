@@ -523,7 +523,8 @@ void OledDisplay::UpdateFace() {
     if (motion == MF::happy) e = "happy";
     if (motion == MF::angry) e = "angry";
     if (motion == MF::surprised) e = "surprised";
-    if (motion == MF::left || motion == MF::right || motion == MF::dizzy) e = "neutral";
+    if (motion == MF::left || motion == MF::right || motion == MF::dizzy ||
+        motion == MF::pain || motion == MF::curious || motion == MF::afraid) e = "neutral";
     const bool sleepy = idle && now - idle_since_ >= 60000;
     const bool closing = idle && !sleepy && now - idle_since_ >= 59000;
     if (sleepy && !sleep_sound_played_) {
@@ -580,6 +581,50 @@ void OledDisplay::UpdateFace() {
     for (auto run : mouth_runs_) lv_obj_add_flag(run, LV_OBJ_FLAG_HIDDEN);
     for (auto run : cheek_runs_) lv_obj_add_flag(run, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(mouth_, LV_OBJ_FLAG_HIDDEN);
+    // Local motion faces: draw only with preallocated OLED objects.
+    // The motion value is already gated by idle, touch, flag and startup.
+    if (motion == MF::pain) {
+        // Squeezed eyes with a slight trembling movement and a wavy grimace.
+        const int shift = int(std::sin(now*0.04f)*2);
+        lv_obj_add_flag(eye_left_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(eye_right_, LV_OBJ_FLAG_HIDDEN);
+        for (int i=0;i<6;++i) {
+            const int x=20+i*5+shift;
+            const int y=14+(i<3?i:5-i)*3;
+            shape(details_[i],x,y,6,5,2);
+            shape(details_[6+i],128-x-6,y,6,5,2);
+        }
+        for(int i=0;i<7;++i)
+            shape(mouth_runs_[i],50+i*4,36+int(2*std::sin(i*1.4f)),4,3,1);
+        return;
+    }
+    if (motion == MF::curious) {
+        // One big round eye and one smaller inquisitive eye, looking upward.
+        shape(eye_left_,23+dx,0,26,26,13);
+        shape(eye_right_,82+dx,5,20,20,10);
+        shape(details_[0],33+dx,5,7,7,3,false);
+        shape(details_[1],89+dx,9,6,6,3,false);
+        shape(mouth_,60,37,8,8,4);
+        return;
+    }
+    if (motion == MF::afraid) {
+        // Trembling round eyes, small pupils and an open mouth.
+        const int shift = int(std::sin(now*0.05f)*2);
+        shape(eye_left_,22+shift,1,28,28,14);
+        shape(eye_right_,78+shift,1,28,28,14);
+        shape(details_[0],32+shift,10,8,8,4,false);
+        shape(details_[1],88+shift,10,8,8,4,false);
+        shape(mouth_,56,34,16,14,7);
+        shape(details_[2],59,37,10,8,4,false);
+        return;
+    }
+    if (motion == MF::surprised) {
+        // A single strong knock: round eyes and a small O-shaped mouth.
+        shape(eye_left_,22+dx,1,28,28,14);
+        shape(eye_right_,78+dx,1,28,28,14);
+        shape(mouth_,59,35,10,12,5);
+        return;
+    }
     int target_h = sleepy ? 3 : sad ? 19 : surprise ? 34 : happy ? 30 : listening ? 34 : 30;
     static float smooth_h = 30.0f;
     smooth_h += (target_h-smooth_h)*0.22f;
