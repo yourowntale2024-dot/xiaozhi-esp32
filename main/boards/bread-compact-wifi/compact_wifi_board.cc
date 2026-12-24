@@ -26,6 +26,7 @@ void HaciImuTask(void* arg) {
     auto dev=static_cast<i2c_master_dev_handle_t>(arg);
     haci::Motion motion;
     int failures=0;
+    bool first_sample=true;
     int interval=0;
     while(true) {
         interval+=configTICK_RATE_HZ;
@@ -41,6 +42,11 @@ void HaciImuTask(void* arg) {
         }
         failures=0;
         auto s=[&](int n){ return int16_t((uint16_t(buf[n])<<8)|buf[n+1]); };
+        if (first_sample) {
+            ESP_LOGI("HaciIMU", "First sample OK: AX=%d AY=%d AZ=%d GX=%d GY=%d GZ=%d",
+                     int(s(0)), int(s(2)), int(s(4)), int(s(8)), int(s(10)), int(s(12)));
+            first_sample=false;
+        }
         haci::current.store(motion.step(s(0)/8192.f,s(2)/8192.f,s(4)/8192.f,
                                        s(8)/65.5f,s(10)/65.5f,s(12)/65.5f));
     }
@@ -51,7 +57,7 @@ void HaciImuTask(void* arg) {
 void StartHaciImu(i2c_master_bus_handle_t bus) {
     // Keep the existing OLED bus; wait for the sensor supply to settle.
     vTaskDelay(pdMS_TO_TICKS(200));
-    ESP_LOGI("HaciIMU", "Diagnostic V4: SDA=%d SCL=%d",
+    ESP_LOGI("HaciIMU", "Diagnostic V5: SDA=%d SCL=%d",
              int(DISPLAY_SDA_PIN), int(DISPLAY_SCL_PIN));
     auto oled_result = i2c_master_probe(bus, 0x3c, 30);
     ESP_LOGI("HaciIMU", "OLED probe 0x3C: %s", esp_err_to_name(oled_result));
@@ -80,7 +86,7 @@ void StartHaciImu(i2c_master_bus_handle_t bus) {
                      unsigned(r), unsigned(v), esp_err_to_name(err));
             return err == ESP_OK;
         };
-        if (result == ESP_OK && id == 0x68 && writeReg(0x6b, 1)) {
+        if (result == ESP_OK && (id == 0x68 || id == 0x70) && writeReg(0x6b, 1)) {
             vTaskDelay(pdMS_TO_TICKS(100));
             if (writeReg(0x1a, 4) && writeReg(0x19, 9) &&
                 writeReg(0x1b, 8) && writeReg(0x1c, 8)) {
@@ -88,11 +94,12 @@ void StartHaciImu(i2c_master_bus_handle_t bus) {
                 ESP_LOGI("HaciIMU", "Read task start: %s",
                          task_result == pdPASS ? "OK" : "FAILED");
                 if (task_result == pdPASS) {
-                    ESP_LOGI("HaciIMU", "MPU6050 OK 0x%02x", unsigned(addr));
+                    ESP_LOGI("HaciIMU", "%s OK 0x%02X (WHO_AM_I=0x%02X)",
+                             id == 0x70 ? "MPU6500" : "MPU6050", unsigned(addr), unsigned(id));
                     return;
                 }
             }
-        } else if (result == ESP_OK && id != 0x68) {
+        } else if (result == ESP_OK && id != 0x68 && id != 0x70) {
             ESP_LOGW("HaciIMU", "Unexpected WHO_AM_I; driver not started");
         }
         i2c_master_bus_rm_device(dev);
@@ -106,7 +113,7 @@ void StartHaciImu(i2c_master_bus_handle_t bus) {
             }
         }
     }
-    ESP_LOGW("HaciIMU", "No usable MPU6050, original face active");
+    ESP_LOGW("HaciIMU", "No usable MPU6050/6500, original face active");
 }
 }
 
