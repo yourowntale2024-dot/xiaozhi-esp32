@@ -8,7 +8,34 @@ enum class Face { normal,left,right,happy,dizzy,angry,surprised,pain,curious,afr
 inline std::atomic<Face> current{Face::normal};
 
 // Boot reference is the user's upright, flat, stationary placement.
-// Learn either raw Z sign, once per power-up, and lock the reference thereafter.
+// Learn either raw Z sign only if no valid saved calibration exists.
+// Versioned, fixed-size NVS record. NVS supplies storage CRC/integrity.
+struct CalibrationRecord {
+    uint32_t magic=0x48414349u; // HACI
+    uint32_t version=1;
+    float scale=1;
+    float basis[3][3]={{1,0,0},{0,1,0},{0,0,1}};
+    float bias[3]={};
+    bool valid() const {
+        if(magic!=0x48414349u || version!=1 || !std::isfinite(scale) ||
+           scale<.75f || scale>1.30f) return false;
+        for(int i=0;i<3;++i) {
+            if(!std::isfinite(bias[i]) || std::fabs(bias[i])>20.f)return false;
+            for(int j=0;j<3;++j)if(!std::isfinite(basis[i][j]))return false;
+        }
+        for(int i=0;i<3;++i)for(int j=0;j<3;++j) {
+            float dot=0;for(int k=0;k<3;++k)dot+=basis[i][k]*basis[j][k];
+            if(std::fabs(dot-(i==j?1.f:0.f))>.03f)return false;
+        }
+        const float det=
+            basis[0][0]*(basis[1][1]*basis[2][2]-basis[1][2]*basis[2][1])-
+            basis[0][1]*(basis[1][0]*basis[2][2]-basis[1][2]*basis[2][0])+
+            basis[0][2]*(basis[1][0]*basis[2][1]-basis[1][1]*basis[2][0]);
+        return det>.97f && std::fabs(basis[2][2])>.83f;
+    }
+};
+static_assert(sizeof(CalibrationRecord)==60, "Unexpected calibration record layout");
+
 struct Calibration {
     bool ready=false;
     int n=0, rejected=0, noisy=0;
@@ -52,6 +79,23 @@ struct Calibration {
         basis[1][0]=basis[2][1]*basis[0][2]-basis[2][2]*basis[0][1];
         basis[1][1]=basis[2][2]*basis[0][0]-basis[2][0]*basis[0][2];
         basis[1][2]=basis[2][0]*basis[0][1]-basis[2][1]*basis[0][0];
+        ready=true;return true;
+    }
+    CalibrationRecord record() const {
+        CalibrationRecord r; r.scale=scale;
+        for(int i=0;i<3;++i) {
+            r.bias[i]=bias[i];
+            for(int j=0;j<3;++j)r.basis[i][j]=basis[i][j];
+        }
+        return r;
+    }
+    bool restore(const CalibrationRecord& r) {
+        if(!r.valid())return false;
+        reset();scale=r.scale;
+        for(int i=0;i<3;++i) {
+            bias[i]=r.bias[i];
+            for(int j=0;j<3;++j)basis[i][j]=r.basis[i][j];
+        }
         ready=true;return true;
     }
     void correct(float& a,float& b,float& c,float& u,float& v,float& w) const {
