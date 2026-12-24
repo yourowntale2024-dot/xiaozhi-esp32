@@ -12,6 +12,8 @@
 #include <esp_log.h>
 #include <esp_err.h>
 #include <esp_timer.h>
+#include <nvs.h>
+#include <cstring>
 #include <driver/i2c_master.h>
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_panel_vendor.h>
@@ -28,6 +30,57 @@ static_assert(HACI_IMU_SDA != DISPLAY_SDA_PIN && HACI_IMU_SDA != DISPLAY_SCL_PIN
               HACI_IMU_SCL != DISPLAY_SDA_PIN && HACI_IMU_SCL != DISPLAY_SCL_PIN,
               "IMU and OLED must use different GPIOs");
 
+// Only this task touches calibration storage; the button requests recalibration.
+std::atomic<bool> haci_recalibrate{false};
+constexpr char HACI_CAL_NAMESPACE[]="haci_imu";
+constexpr char HACI_CAL_KEY[]="cal_v1";
+bool LoadHaciCalibration(haci::Calibration& calibration) {
+    nvs_handle_t handle;
+    auto err=nvs_open(HACI_CAL_NAMESPACE,NVS_READONLY,&handle);
+    if(err!=ESP_OK) {
+        if(err!=ESP_ERR_NVS_NOT_FOUND)
+            ESP_LOGW("HaciIMU","Calibration NVS open: %s",esp_err_to_name(err));
+        return false;
+    }
+    haci::CalibrationRecord record{};
+    size_t size=sizeof(record);
+    err=nvs_get_blob(handle,HACI_CAL_KEY,&record,&size);
+    nvs_close(handle);
+    if(err==ESP_OK && size==sizeof(record) && calibration.restore(record)) {
+        ESP_LOGI("HaciIMU","Calibration loaded: raw upright Z=%+.3f gravity=%.3f",
+                 double(calibration.basis[2][2]),double(calibration.scale));
+        return true;
+    }
+    if(err!=ESP_ERR_NVS_NOT_FOUND)
+        ESP_LOGW("HaciIMU","Saved calibration invalid or unreadable; new calibration required");
+    return false;
+}
+bool SaveHaciCalibration(const haci::Calibration& calibration) {
+    const auto record=calibration.record();
+    if(!calibration.ready || !record.valid())return false;
+    nvs_handle_t handle;
+    auto err=nvs_open(HACI_CAL_NAMESPACE,NVS_READWRITE,&handle);
+    if(err!=ESP_OK){
+        ESP_LOGW("HaciIMU","Calibration save open failed: %s",esp_err_to_name(err));
+        return false;
+    }
+    err=nvs_set_blob(handle,HACI_CAL_KEY,&record,sizeof(record));
+    if(err==ESP_OK)err=nvs_commit(handle);
+    nvs_close(handle);
+    if(err!=ESP_OK){
+        ESP_LOGW("HaciIMU","Calibration save failed: %s",esp_err_to_name(err));
+        return false;
+    }
+    haci::Calibration verify;
+    if(!LoadHaciCalibration(verify)) return false;
+    const auto readback=verify.record();
+    if(std::memcmp(&record,&readback,sizeof(record))!=0){
+        ESP_LOGW("HaciIMU","Calibration write verification failed");
+        return false;
+    }
+    ESP_LOGI("HaciIMU","Calibration saved and verified");
+    return true;
+}
 const char* HaciFaceName(haci::Face face) {
     switch(face) {
         case haci::Face::left: return "left";
@@ -55,7 +108,8 @@ void HaciImuTask(void* arg) {
     float corrected_z = 0;
     int raw_z = 0;
     haci::current.store(haci::Face::normal);
-    ESP_LOGI("HaciIMU", "Keep robot upright and still until Calibration OK");
+    bool persisted=LoadHaciCalibration(calibration);
+    if(!persisted) ESP_LOGI("HaciIMU", "First calibration: keep robot upright and still until Calibration saved");
     auto publish = [](haci::Face next) {
         if(haci::current.exchange(next) != next) {
             ESP_LOGI("HaciIMU", "Face=%s", HaciFaceName(next));
@@ -72,6 +126,12 @@ void HaciImuTask(void* arg) {
         const bool valid = err == ESP_OK && haci::Motion::valid_raw(
             sample(0), sample(2), sample(4), sample(8), sample(10), sample(12));
         const bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
+        if(haci_recalibrate.exchange(false)) {
+            calibration=haci::Calibration{}; motion=haci::Motion{}; persisted=false;
+            publish(haci::Face::normal);
+            ESP_LOGI("HaciIMU","Recalibration requested: keep robot upright until saved");
+            // Retain the previous NVS record until the replacement is successful.
+        }
         if (!idle) {
             // Do not carry a motion reaction from the conversation into idle.
             motion = haci::Motion{};
@@ -107,6 +167,7 @@ void HaciImuTask(void* arg) {
                 ESP_LOGI("HaciIMU", "Calibration OK: raw upright Z=%+.3f gravity=%.3f gyro bias=(%.2f,%.2f,%.2f)",
                          double(calibration.basis[2][2]), double(calibration.scale), double(calibration.bias[0]),
                          double(calibration.bias[1]), double(calibration.bias[2]));
+                persisted=SaveHaciCalibration(calibration);
             }
             calibration.correct(a,b,c,u,v,w);
             corrected_z=c; raw_z=int(sample(4));
@@ -115,8 +176,8 @@ void HaciImuTask(void* arg) {
             else publish(haci::Face::normal);
         }
         if (now - last_report >= 5000000) {
-            ESP_LOGI("HaciIMU", "5s samples: ok=%u errors=%u invalid=%u rawAZ=%d uprightZ=%.3f calibrated=%d",
-                     good, errors, invalid, raw_z, double(corrected_z), int(calibration.ready));
+            ESP_LOGI("HaciIMU", "5s samples: ok=%u errors=%u invalid=%u rawAZ=%d uprightZ=%.3f calibrated=%d saved=%d",
+                     good, errors, invalid, raw_z, double(corrected_z), int(calibration.ready), int(persisted));
             last_report = now;
             good = errors = invalid = 0;
         }
@@ -126,7 +187,7 @@ void HaciImuTask(void* arg) {
 void StartHaciImu(i2c_master_bus_handle_t bus) {
     // Dedicated IMU bus; wait for the sensor supply to settle.
     vTaskDelay(pdMS_TO_TICKS(200));
-    ESP_LOGI("HaciIMU", "V11 dedicated I2C1: SDA=%d SCL=%d, 50kHz, automatic boot reference",
+    ESP_LOGI("HaciIMU", "V12 dedicated I2C1: SDA=%d SCL=%d, 50kHz, persistent calibration",
              int(HACI_IMU_SDA), int(HACI_IMU_SCL));
     bool sensor_ack = false;
     for (int addr = 0x68; addr <= 0x69; ++addr) {
@@ -285,6 +346,13 @@ private:
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) { EnterWifiConfigMode(); return; }
             app.ToggleChatState();
+        });
+        boot_button_.OnLongPress([this]() {
+            Application::GetInstance().Schedule([this]() {
+                if(Application::GetInstance().GetDeviceState()!=kDeviceStateIdle) return;
+                haci_recalibrate.store(true);
+                GetDisplay()->ShowNotification("Kalibrasyon");
+            });
         });
         esp_timer_create_args_t timer_args = {};
         timer_args.callback = [](void* arg) {
